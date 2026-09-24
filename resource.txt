@@ -1,20 +1,25 @@
 -> Google Fonts: Space Grotesk, Inter, JetBrains Mono for typography in style.css
--> OpenWeather Geocoding API for city search autocomplete & reverse geocoding in script.js
--> OpenWeather Current Weather API for live conditions in script.js
--> OpenWeather 5 Day / 3 Hour Forecast API for the daily strip, hourly strip and precipitation probability in script.js
--> OpenWeather Air Pollution API for AQI and the PM2.5 reading in script.js
+-> Open-Meteo Forecast API for current conditions, 24-hour strip, 16-day forecast and the recent past (~90 days) in script.js
+-> Open-Meteo Historical Weather API (ERA5 reanalysis) for any date back to 1940 in script.js
+-> Open-Meteo Air Quality API (CAMS) for US AQI and pollutant readings in script.js
+-> Open-Meteo Geocoding API for city search autocomplete in script.js
+-> Nominatim (OpenStreetMap) reverse geocoding for "use my location" in script.js
+-> WMO weather interpretation codes mapped to icons, labels and sky themes in script.js
 -> Browser Geolocation API for "use my location" in script.js
 -> Canvas 2D API for the ambient rain/snow/star/lightning particle layer in script.js
--> Inline SVG icon set (hand-built, no icon library) for weather condition icons
--> Inline SVG polyline for the hourly temperature sparkline, positioned from measured DOM offsets
--> SVG path geometry (getTotalLength / getPointAtLength) for the sunrise-to-sunset arc in script.js
+-> Inline SVG icon set (hand-built, no icon library), animated with CSS keyframes for the hero
+-> Hand-built SVG line/bar chart with pointer scrubbing for the tile detail sheets
+-> Native <dialog> (showModal) for the detail and tile-editor bottom sheets
+-> Pointer Events + setPointerCapture for drag-to-reorder tiles
+-> Native <input type="date"> for picking any date from 1940 to the end of the forecast
 -> AbortController + AbortSignal for cancelling superseded requests and timing out slow ones
--> localStorage for persisted unit preference, saved places, recent searches and the last-good payload
--> History API (replaceState) + URLSearchParams for shareable, bookmarkable city links
--> Clipboard API for the share button
+-> localStorage for unit, saved places, recent searches, tile layout and the last-good payload
+-> History API (replaceState) + URLSearchParams for shareable place + date links
+-> Web Share API (phones) and Clipboard API (desktop) for the share button
 -> Service Worker + Cache API for offline app-shell support in sw.js
--> Web App Manifest for installability in manifest.webmanifest
--> CSS @property for animating custom properties, backdrop-filter for the glass surfaces
+-> Web App Manifest + beforeinstallprompt + apple-mobile-web-app meta tags for installing on Android and iOS
+-> CSS env(safe-area-inset-*) for notch/home-bar padding in the standalone app
+-> CSS @property for animating custom properties, backdrop-filter for the glass surfaces, :has() for scroll lock
 -> WCAG relative-luminance formula (implemented in script.js) to pick dark vs light ink for the live backdrop
--> Magnus-Tetens formula (implemented in script.js) to derive dew point from temperature and humidity
+-> Mean synodic month (implemented in script.js) for the moon phase tile
 -> WAI-ARIA combobox pattern (aria-expanded / aria-activedescendant / role=listbox) for the search dropdown

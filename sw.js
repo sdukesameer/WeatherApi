@@ -6,7 +6,7 @@
 // story in one place.
 // =========================================================
 
-const CACHE = "skyline-shell-v1";
+const CACHE = "skyline-shell-v2";
 const SHELL = [
   "./",
   "./index.html",
@@ -15,6 +15,9 @@ const SHELL = [
   "./manifest.webmanifest",
   "./favicon.svg",
   "./icon.svg",
+  "./icon-192.png",
+  "./icon-512.png",
+  "./apple-touch-icon.png",
 ];
 
 self.addEventListener("install", (event) => {
@@ -41,8 +44,10 @@ self.addEventListener("fetch", (event) => {
 
   const url = new URL(request.url);
 
-  // Never intercept the API: stale weather served silently would be a lie.
-  if (url.hostname.endsWith("openweathermap.org")) return;
+  // Only the app shell and fonts are ours to cache. Weather/geocoding APIs pass
+  // straight through: stale weather served silently would be a lie.
+  const isFont = url.hostname === "fonts.googleapis.com" || url.hostname === "fonts.gstatic.com";
+  if (url.origin !== self.location.origin && !isFont) return;
 
   // Same-origin shell → network-first with a cache fallback, so a deployed
   // update is picked up immediately but offline still works.
@@ -61,7 +66,7 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Cross-origin (Google Fonts) → cache-first; these URLs are content-versioned.
+  // Google Fonts → cache-first; these URLs are content-versioned.
   event.respondWith(
     caches.match(request).then((hit) => {
       if (hit) return hit;

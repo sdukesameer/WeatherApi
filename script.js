@@ -1,32 +1,40 @@
 // =========================================================
 // Skyline — Weather Dashboard
-// Vanilla JS · OpenWeather API (Geocoding, Current, Forecast, Air Pollution)
+// Vanilla JS · Open-Meteo (Forecast, Historical archive, Air Quality, Geocoding)
+// No API key: every endpoint used here is free and keyless.
 //
-// Organised top-to-bottom: config → storage → state → DOM refs → icons →
-// units/format → sky theme → canvas → API layer → render → events → init
+// Organised top-to-bottom: config → storage → state → DOM refs → icons & codes →
+// units/format → sky theme → canvas → API layer → data model → render → tiles →
+// charts & sheets → events → install → init
 // =========================================================
 
 const CONFIG = {
-  base: "https://api.openweathermap.org",
+  forecastUrl: "https://api.open-meteo.com/v1/forecast",
+  archiveUrl: "https://archive-api.open-meteo.com/v1/archive",
+  airUrl: "https://air-quality-api.open-meteo.com/v1/air-quality",
+  geocodeUrl: "https://geocoding-api.open-meteo.com/v1/search",
+  reverseUrl: "https://nominatim.openstreetmap.org/reverse",
+  forecastDays: 16,
+  // The forecast endpoint also serves the recent past (up to 92 days back, with
+  // UV/visibility/rain chance); anything older comes from the ERA5 archive.
+  recentPastDays: 90,
+  historyStart: "1940-01-01",
+  airDays: 5,
   recentLimit: 6,
   favoriteLimit: 8,
   // Auto-refresh cadence, and the age at which cached data counts as stale.
   refreshMs: 10 * 60 * 1000,
-  requestTimeoutMs: 12000,
-  suggestDebounceMs: 300,
-  // NOTE: a static, backend-less site cannot hide an API key — whatever ships
-  // here is readable by anyone. This one is a throwaway demo key; users can
-  // point the app at their own with:  Skyline.setApiKey("<key>")
-  // For anything beyond a portfolio piece, proxy the calls through a backend.
-  demoKey: "c83a00a0e97d817f5c832504db83af6e",
+  requestTimeoutMs: 15000,
+  suggestDebounceMs: 250,
 };
 
 const KEYS = {
   unit: "skyline:unit",
   recent: "skyline:recent",
   favorites: "skyline:favorites",
-  cache: "skyline:cache",
-  apiKey: "skyline:apiKey",
+  cache: "skyline:cache:v2",
+  tiles: "skyline:tiles",
+  installDismissed: "skyline:installDismissed",
 };
 
 // ---------- Storage (never let bad localStorage break the app) ----------
@@ -69,125 +77,134 @@ const state = {
   recent: [],
   favorites: [],
   place: null, // { lat, lon, name, country }
-  station: null, // nearest reporting station, when it differs from the place name
-  data: null, // { current, forecast, air, fetchedAt, stale }
-  selectedDay: null, // ISO date string when a forecast day is expanded
+  raw: null, // { forecast, air } — API JSON as received, kept for the offline cache
+  data: null, // normalised: { tz, current, hourly, daily, air, airNow, fetchedAt, stale }
+  selectedDate: null, // YYYY-MM-DD in the city's zone; null means today
+  history: new Map(), // date key → { tz, day, hours, source } for dates outside the forecast
+  tiles: [], // [{ id, on }] in display order
+  openTile: null,
   suggestions: [],
   activeSuggestion: -1,
   suggestSeq: 0,
   weatherAbort: null,
+  dayAbort: null,
   refreshTimer: null,
   tickTimer: null,
 };
 
-// Fetch everything in metric and convert at render time, so flipping °C/°F is
-// instant and costs no extra API calls.
-const FETCH_UNITS = "metric";
-
 // ---------- DOM refs ----------
+const $ = (id) => document.getElementById(id);
 const el = {
-  form: document.getElementById("search-form"),
-  input: document.getElementById("search-input"),
-  suggestions: document.getElementById("suggestions"),
-  locateBtn: document.getElementById("locate-btn"),
-  unitToggle: document.getElementById("unit-toggle"),
-  placesBar: document.getElementById("places-bar"),
+  form: $("search-form"),
+  input: $("search-input"),
+  suggestions: $("suggestions"),
+  locateBtn: $("locate-btn"),
+  unitToggle: $("unit-toggle"),
+  placesBar: $("places-bar"),
 
-  statusBanner: document.getElementById("status-banner"),
-  statusText: document.getElementById("status-text"),
-  statusRetry: document.getElementById("status-retry"),
-  statusDismiss: document.getElementById("status-dismiss"),
+  statusBanner: $("status-banner"),
+  statusText: $("status-text"),
+  statusRetry: $("status-retry"),
+  statusDismiss: $("status-dismiss"),
+  installBanner: $("install-banner"),
+  installText: $("install-text"),
+  installBtn: $("install-btn"),
+  installDismiss: $("install-dismiss"),
 
-  dashboard: document.getElementById("dashboard"),
-  skeleton: document.getElementById("skeleton"),
+  dashboard: $("dashboard"),
+  skeleton: $("skeleton"),
 
-  cityName: document.getElementById("city-name"),
-  cityMeta: document.getElementById("city-meta"),
-  favBtn: document.getElementById("fav-btn"),
-  shareBtn: document.getElementById("share-btn"),
-  refreshBtn: document.getElementById("refresh-btn"),
-  conditionIcon: document.getElementById("condition-icon"),
-  temp: document.getElementById("temp"),
-  conditionLabel: document.getElementById("condition-label"),
-  feelsLike: document.getElementById("feels-like"),
-  hiLo: document.getElementById("hi-lo"),
+  cityName: $("city-name"),
+  cityMeta: $("city-meta"),
+  favBtn: $("fav-btn"),
+  shareBtn: $("share-btn"),
+  refreshBtn: $("refresh-btn"),
+  heroArt: $("hero-art"),
+  temp: $("temp"),
+  conditionLabel: $("condition-label"),
+  feelsLike: $("feels-like"),
+  hiLo: $("hi-lo"),
 
-  sunArcWrap: document.getElementById("sun-arc-wrap"),
-  sunDot: document.getElementById("sun-dot"),
-  sunPath: document.getElementById("sun-path"),
-  sunriseLabel: document.getElementById("sunrise-label"),
-  sunsetLabel: document.getElementById("sunset-label"),
-  sunCaption: document.getElementById("sun-caption"),
+  datePrev: $("date-prev"),
+  dateNext: $("date-next"),
+  dateInput: $("date-input"),
+  dateToday: $("date-today"),
 
-  statHumidity: document.getElementById("stat-humidity"),
-  statHumiditySub: document.getElementById("stat-humidity-sub"),
-  statWind: document.getElementById("stat-wind"),
-  statWindSub: document.getElementById("stat-wind-sub"),
-  windArrow: document.getElementById("wind-arrow"),
-  statPressure: document.getElementById("stat-pressure"),
-  statPressureSub: document.getElementById("stat-pressure-sub"),
-  statVisibility: document.getElementById("stat-visibility"),
-  statVisibilitySub: document.getElementById("stat-visibility-sub"),
-  statAqi: document.getElementById("stat-aqi"),
-  statAqiSub: document.getElementById("stat-aqi-sub"),
-  statDew: document.getElementById("stat-dew"),
-  statDewSub: document.getElementById("stat-dew-sub"),
-  statClouds: document.getElementById("stat-clouds"),
-  statCloudsSub: document.getElementById("stat-clouds-sub"),
-  statPrecip: document.getElementById("stat-precip"),
-  statPrecipSub: document.getElementById("stat-precip-sub"),
+  hourlyTitle: $("hourly-title"),
+  hourlyStrip: $("hourly-strip"),
+  hourlyScroll: $("hourly-scroll"),
+  hourlySpark: $("hourly-spark"),
+  dailyList: $("daily-list"),
+  tiles: $("tiles"),
+  editTiles: $("edit-tiles"),
 
-  forecastStrip: document.getElementById("forecast-strip"),
-  forecastNote: document.getElementById("forecast-note"),
-  hourlyTitle: document.getElementById("hourly-title"),
-  hourlyReset: document.getElementById("hourly-reset"),
-  hourlyStrip: document.getElementById("hourly-strip"),
-  hourlyScroll: document.getElementById("hourly-scroll"),
-  hourlySpark: document.getElementById("hourly-spark"),
+  detailSheet: $("detail-sheet"),
+  detailTitle: $("detail-title"),
+  detailDay: $("detail-day"),
+  detailPrev: $("detail-prev"),
+  detailNext: $("detail-next"),
+  detailBody: $("detail-body"),
+  tilesSheet: $("tiles-sheet"),
+  tilesEditor: $("tiles-editor"),
+  tilesReset: $("tiles-reset"),
 };
 
 // ---------- Icon set (inline SVG, currentColor) ----------
+// Class hooks (rays / drops / bolt) let CSS animate the large hero icon.
 const ICONS = {
-  sun: `<svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="4.5" stroke="currentColor" stroke-width="1.6"/><g stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M12 2v2.4M12 19.6V22M4.2 4.2l1.7 1.7M18.1 18.1l1.7 1.7M2 12h2.4M19.6 12H22M4.2 19.8l1.7-1.7M18.1 5.9l1.7-1.7"/></g></svg>`,
+  sun: `<svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="4.5" stroke="currentColor" stroke-width="1.6"/><g class="rays" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M12 2v2.4M12 19.6V22M4.2 4.2l1.7 1.7M18.1 18.1l1.7 1.7M2 12h2.4M19.6 12H22M4.2 19.8l1.7-1.7M18.1 5.9l1.7-1.7"/></g></svg>`,
   moon: `<svg viewBox="0 0 24 24" fill="none"><path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a6.8 6.8 0 0 0 10.5 10.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>`,
   cloud: `<svg viewBox="0 0 24 24" fill="none"><path d="M6.5 18a4 4 0 1 1 .74-7.94 5.5 5.5 0 0 1 10.68 1.6A3.8 3.8 0 0 1 17 18H6.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>`,
   cloudSun: `<svg viewBox="0 0 24 24" fill="none"><circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.6"/><g stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M8 2.5v1.6M3.5 8H2M4.6 4.6l1.1 1.1"/></g><path d="M8.2 18h9.3A3.8 3.8 0 0 0 18 10.4a5.5 5.5 0 0 0-8-4.3" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>`,
-  rain: `<svg viewBox="0 0 24 24" fill="none"><path d="M6.5 14.5a4 4 0 1 1 .74-7.94 5.5 5.5 0 0 1 10.68 1.6A3.8 3.8 0 0 1 17 14.5H6.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><g stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M8 17.5l-1 2.5M12.5 17.5l-1 2.5M17 17.5l-1 2.5"/></g></svg>`,
-  thunder: `<svg viewBox="0 0 24 24" fill="none"><path d="M6.5 13.5a4 4 0 1 1 .74-7.94 5.5 5.5 0 0 1 10.68 1.6A3.8 3.8 0 0 1 17 13.5H6.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M13 14l-3 5h3l-2 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
-  snow: `<svg viewBox="0 0 24 24" fill="none"><path d="M6.5 13.5a4 4 0 1 1 .74-7.94 5.5 5.5 0 0 1 10.68 1.6A3.8 3.8 0 0 1 17 13.5H6.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><g stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M9 17v4M9 17.8l-1.6 1M9 17.8l1.6 1M15 17v4M15 17.8l-1.6 1M15 17.8l1.6 1"/></g></svg>`,
+  rain: `<svg viewBox="0 0 24 24" fill="none"><path d="M6.5 14.5a4 4 0 1 1 .74-7.94 5.5 5.5 0 0 1 10.68 1.6A3.8 3.8 0 0 1 17 14.5H6.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><g class="drops" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M8 17.5l-1 2.5M12.5 17.5l-1 2.5M17 17.5l-1 2.5"/></g></svg>`,
+  thunder: `<svg viewBox="0 0 24 24" fill="none"><path d="M6.5 13.5a4 4 0 1 1 .74-7.94 5.5 5.5 0 0 1 10.68 1.6A3.8 3.8 0 0 1 17 13.5H6.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path class="bolt" d="M13 14l-3 5h3l-2 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  snow: `<svg viewBox="0 0 24 24" fill="none"><path d="M6.5 13.5a4 4 0 1 1 .74-7.94 5.5 5.5 0 0 1 10.68 1.6A3.8 3.8 0 0 1 17 13.5H6.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><g class="drops" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M9 17v4M9 17.8l-1.6 1M9 17.8l1.6 1M15 17v4M15 17.8l-1.6 1M15 17.8l1.6 1"/></g></svg>`,
   mist: `<svg viewBox="0 0 24 24" fill="none"><g stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 9h13M4 13h16M4 17h11"/></g></svg>`,
 };
 
-const isNightIcon = (iconCode) => typeof iconCode === "string" && iconCode.endsWith("n");
+// WMO weather interpretation codes → [description, kind].
+const WMO = {
+  0: ["Clear sky", "clear"], 1: ["Mainly clear", "clear"], 2: ["Partly cloudy", "partly"], 3: ["Overcast", "cloudy"],
+  45: ["Fog", "fog"], 48: ["Freezing fog", "fog"],
+  51: ["Light drizzle", "rain"], 53: ["Drizzle", "rain"], 55: ["Heavy drizzle", "rain"],
+  56: ["Freezing drizzle", "rain"], 57: ["Heavy freezing drizzle", "rain"],
+  61: ["Light rain", "rain"], 63: ["Rain", "rain"], 65: ["Heavy rain", "rain"],
+  66: ["Freezing rain", "rain"], 67: ["Heavy freezing rain", "rain"],
+  71: ["Light snow", "snow"], 73: ["Snow", "snow"], 75: ["Heavy snow", "snow"], 77: ["Snow grains", "snow"],
+  80: ["Light showers", "rain"], 81: ["Showers", "rain"], 82: ["Violent showers", "rain"],
+  85: ["Snow showers", "snow"], 86: ["Heavy snow showers", "snow"],
+  95: ["Thunderstorm", "thunder"], 96: ["Thunderstorm with hail", "thunder"], 99: ["Severe thunderstorm with hail", "thunder"],
+};
+const wmo = (code) => WMO[code] || ["—", "cloudy"];
 
-function iconFor(main, iconCode) {
-  const night = isNightIcon(iconCode);
-  switch (main) {
-    case "Clear": return night ? ICONS.moon : ICONS.sun;
-    case "Clouds": return night ? ICONS.cloud : ICONS.cloudSun;
-    case "Rain":
-    case "Drizzle": return ICONS.rain;
-    case "Thunderstorm": return ICONS.thunder;
-    case "Snow": return ICONS.snow;
-    default: return ICONS.mist; // Mist, Smoke, Haze, Fog, Dust, Sand, Ash, Squall, Tornado
+function iconFor(code, isDay = true) {
+  switch (wmo(code)[1]) {
+    case "clear": return isDay ? ICONS.sun : ICONS.moon;
+    case "partly": return isDay ? ICONS.cloudSun : ICONS.cloud;
+    case "cloudy": return ICONS.cloud;
+    case "rain": return ICONS.rain;
+    case "thunder": return ICONS.thunder;
+    case "snow": return ICONS.snow;
+    default: return ICONS.mist;
   }
 }
 
-function conditionKey(main, iconCode) {
-  switch (main) {
-    case "Clear": return isNightIcon(iconCode) ? "clear-night" : "clear-day";
-    case "Clouds": return "clouds";
-    case "Rain":
-    case "Drizzle": return "rain";
-    case "Thunderstorm": return "thunderstorm";
-    case "Snow": return "snow";
+// Maps onto the sky theme / particle modes.
+function conditionKey(code, isDay = true) {
+  switch (wmo(code)[1]) {
+    case "clear": return isDay ? "clear-day" : "clear-night";
+    case "partly":
+    case "cloudy": return "clouds";
+    case "rain": return "rain";
+    case "thunder": return "thunderstorm";
+    case "snow": return "snow";
     default: return "mist";
   }
 }
 
 // ---------- Units & formatting ----------
-// OpenWeather metric gives °C, m/s, metres and hPa. Everything below converts
-// from those canonical values so no re-fetch is needed on a unit switch.
+// Requested in °C, m/s, metres, hPa and mm. Everything below converts from
+// those canonical values so no re-fetch is needed on a unit switch.
 const UNITS = {
   metric: {
     temp: (c) => c,
@@ -249,8 +266,12 @@ function depth(mm) {
   return isNum(mm) ? `${u.depth(mm).toFixed(u.depthLabel === "in" ? 2 : 1)} ${u.depthLabel}` : "--";
 }
 
+const pct = (v) => (isNum(v) ? `${Math.round(v)}%` : "--");
+
 // A city's local wall clock = its UTC instant shifted by the city's offset,
 // then read back with the getUTC* family so the browser's own zone never leaks in.
+// ponytail: one offset per response — hours across a DST switch inside the
+// 16-day window read an hour off. Use `timezone` + Intl if that ever matters.
 const shiftToCity = (unixSeconds, tzOffsetSeconds) =>
   new Date((unixSeconds + (tzOffsetSeconds || 0)) * 1000);
 
@@ -263,6 +284,9 @@ function formatCityTime(unixSeconds, tzOffsetSeconds) {
 // Calendar day in the *city's* zone, as YYYY-MM-DD.
 const cityDateKey = (unixSeconds, tzOffsetSeconds) =>
   shiftToCity(unixSeconds, tzOffsetSeconds).toISOString().slice(0, 10);
+
+const shiftKey = (key, days) => new Date(Date.parse(key) + days * 86400000).toISOString().slice(0, 10);
+const daysBetween = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 86400000);
 
 // Format a YYYY-MM-DD key without letting the browser's timezone shift the day.
 function formatDayKey(key, options) {
@@ -290,17 +314,43 @@ function relativeTime(timestampMs) {
 const COMPASS = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"];
 const compassPoint = (deg) => (isNum(deg) ? COMPASS[Math.round(deg / 22.5) % 16] : "");
 
-const AQI_SCALE = { 1: "Good", 2: "Fair", 3: "Moderate", 4: "Poor", 5: "Very Poor" };
-const aqiLabel = (aqi) => AQI_SCALE[aqi] || "--";
+// US EPA AQI bands.
+function aqiLabel(aqi) {
+  if (!isNum(aqi)) return "--";
+  if (aqi <= 50) return "Good";
+  if (aqi <= 100) return "Moderate";
+  if (aqi <= 150) return "Unhealthy for sensitive groups";
+  if (aqi <= 200) return "Unhealthy";
+  if (aqi <= 300) return "Very unhealthy";
+  return "Hazardous";
+}
 
-// Magnus-Tetens approximation — the current-weather endpoint has no dew point,
-// but it is well determined by temperature and relative humidity.
-function dewPointC(tempC, humidity) {
-  if (!isNum(tempC) || !isNum(humidity) || humidity <= 0) return null;
-  const a = 17.625;
-  const b = 243.04;
-  const gamma = Math.log(humidity / 100) + (a * tempC) / (b + tempC);
-  return (b * gamma) / (a - gamma);
+const uvLabel = (uv) => (uv < 3 ? "Low" : uv < 6 ? "Moderate" : uv < 8 ? "High" : uv < 11 ? "Very high" : "Extreme");
+
+const BEAUFORT = [[0.5, "Calm"], [1.6, "Light air"], [3.4, "Light breeze"], [5.5, "Gentle breeze"], [8, "Moderate breeze"],
+  [10.8, "Fresh breeze"], [13.9, "Strong breeze"], [17.2, "Near gale"], [20.8, "Gale"], [24.5, "Strong gale"],
+  [28.5, "Storm"], [32.7, "Violent storm"]];
+const beaufort = (ms) => (isNum(ms) ? (BEAUFORT.find(([limit]) => ms < limit) || [0, "Hurricane force"])[1] : "");
+
+const dewComfort = (dew) => (dew >= 24 ? "Oppressive" : dew >= 20 ? "Muggy" : dew >= 16 ? "Sticky" : dew >= 10 ? "Comfortable" : "Dry air");
+const visibilityLabel = (m) => (m >= 10000 ? "Clear" : m >= 4000 ? "Moderate" : m >= 1000 ? "Poor" : "Fog");
+const cloudLabel = (c) => (c <= 10 ? "Clear sky" : c <= 50 ? "Partly cloudy" : c <= 85 ? "Mostly cloudy" : "Overcast");
+
+// Moon phase from a reference new moon (2000-01-06 18:14 UTC) — no API needed.
+const SYNODIC = 29.530588853;
+const MOON_NAMES = ["New moon", "Waxing crescent", "First quarter", "Waxing gibbous", "Full moon", "Waning gibbous", "Last quarter", "Waning crescent"];
+const MOON_EMOJI = ["🌑", "🌒", "🌓", "🌔", "🌕", "🌖", "🌗", "🌘"];
+function moonPhase(unix) {
+  const age = ((((unix - 947182440) / 86400) % SYNODIC) + SYNODIC) % SYNODIC;
+  const index = Math.floor((age / SYNODIC) * 8 + 0.5) % 8;
+  return {
+    age,
+    name: MOON_NAMES[index],
+    emoji: MOON_EMOJI[index],
+    illumination: (1 - Math.cos((2 * Math.PI * age) / SYNODIC)) / 2,
+    nextFull: unix + (((SYNODIC / 2 - age) % SYNODIC + SYNODIC) % SYNODIC) * 86400,
+    nextNew: unix + (SYNODIC - age) * 86400,
+  };
 }
 
 function debounce(fn, wait) {
@@ -336,8 +386,7 @@ const CONDITION_TINTS = {
 function getSkyPhase(now, sunrise, sunset) {
   const twilight = 45 * 60;
   const dayLength = sunset - sunrise;
-  // Polar day/night: the API can report sunrise === sunset, which would make
-  // the progress fraction NaN.
+  // Polar night has no usable sunrise/sunset, which would make the progress NaN.
   if (!isNum(dayLength) || dayLength <= 0) return "night";
   if (now < sunrise - twilight || now > sunset + twilight) return "night";
   if (now < sunrise + twilight) return "dawn";
@@ -371,10 +420,10 @@ function luminance([r, g, b]) {
   return 0.2126 * rs + 0.7152 * gs + 0.0722 * bs;
 }
 
-function applySkyTheme(main, iconCode, sunrise, sunset, now) {
+function applySkyTheme(condKey, sunrise, sunset, now) {
   const phase = getSkyPhase(now, sunrise, sunset);
   const { bg: [bg1Base, bg2Base], accent } = SKY_PHASES[phase];
-  const tint = CONDITION_TINTS[conditionKey(main, iconCode)];
+  const tint = CONDITION_TINTS[condKey];
   const bg1 = tint ? mixRgb(bg1Base, tint.toward, tint.amount) : hexToRgb(bg1Base);
   const bg2 = tint ? mixRgb(bg2Base, tint.toward, tint.amount) : hexToRgb(bg2Base);
 
@@ -396,7 +445,7 @@ function applySkyTheme(main, iconCode, sunrise, sunset, now) {
 
 // ---------- Sky canvas (ambient particles) ----------
 const canvas = document.getElementById("sky-canvas");
-const ctx = canvas ? canvas.getContext("2d") : null;
+const ctx2d = canvas ? canvas.getContext("2d") : null;
 const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
 const sky = {
@@ -411,14 +460,14 @@ const sky = {
 };
 
 function resizeCanvas() {
-  if (!canvas || !ctx) return;
+  if (!canvas || !ctx2d) return;
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   sky.width = window.innerWidth;
   sky.height = window.innerHeight;
   // Back the canvas with device pixels so particles aren't blurry on retina.
   canvas.width = Math.round(sky.width * dpr);
   canvas.height = Math.round(sky.height * dpr);
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
   seedParticles(sky.mode); // re-seed so nothing is stranded off-screen
 }
 
@@ -454,15 +503,15 @@ function seedParticles(mode) {
 
 function drawSky(animate) {
   const { width: w, height: h } = sky;
-  ctx.clearRect(0, 0, w, h);
+  ctx2d.clearRect(0, 0, w, h);
 
   if (sky.mode === "rain" || sky.mode === "thunderstorm") {
-    ctx.strokeStyle = "rgba(180, 220, 255, 0.35)";
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
+    ctx2d.strokeStyle = "rgba(180, 220, 255, 0.35)";
+    ctx2d.lineWidth = 1.4;
+    ctx2d.beginPath();
     sky.particles.forEach((p) => {
-      ctx.moveTo(p.x, p.y);
-      ctx.lineTo(p.x - 2, p.y + p.len);
+      ctx2d.moveTo(p.x, p.y);
+      ctx2d.lineTo(p.x - 2, p.y + p.len);
       if (!animate) return;
       p.y += p.speed;
       if (p.y > h) {
@@ -470,7 +519,7 @@ function drawSky(animate) {
         p.x = Math.random() * w;
       }
     });
-    ctx.stroke();
+    ctx2d.stroke();
 
     // Occasional lightning wash, so thunderstorms read differently from rain.
     if (sky.mode === "thunderstorm" && animate) {
@@ -481,17 +530,17 @@ function drawSky(animate) {
         sky.nextFlashAt = 180 + Math.floor(Math.random() * 420);
       }
       if (sky.flash > 0) {
-        ctx.fillStyle = `rgba(214, 226, 255, ${sky.flash * 0.16})`;
-        ctx.fillRect(0, 0, w, h);
+        ctx2d.fillStyle = `rgba(214, 226, 255, ${sky.flash * 0.16})`;
+        ctx2d.fillRect(0, 0, w, h);
         sky.flash = Math.max(0, sky.flash - 0.08);
       }
     }
   } else if (sky.mode === "snow") {
-    ctx.fillStyle = "rgba(255,255,255,0.85)";
+    ctx2d.fillStyle = "rgba(255,255,255,0.85)";
     sky.particles.forEach((p) => {
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
-      ctx.fill();
+      ctx2d.beginPath();
+      ctx2d.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+      ctx2d.fill();
       if (!animate) return;
       p.y += p.speed;
       p.x += p.drift;
@@ -506,10 +555,10 @@ function drawSky(animate) {
     sky.particles.forEach((p) => {
       if (animate) p.tw += 0.02;
       const alpha = 0.4 + Math.sin(p.tw) * 0.4;
-      ctx.fillStyle = `rgba(255,255,255,${Math.max(0, alpha)})`;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
-      ctx.fill();
+      ctx2d.fillStyle = `rgba(255,255,255,${Math.max(0, alpha)})`;
+      ctx2d.beginPath();
+      ctx2d.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+      ctx2d.fill();
     });
   }
 }
@@ -526,14 +575,12 @@ function stopSky() {
   }
 }
 
-// The original looped requestAnimationFrame forever, even with zero particles
-// and even when the user asked for reduced motion. Now the loop only runs when
-// there is something to animate and the tab is visible.
+// Only loop when there is something to animate, motion is allowed and the tab is visible.
 function startSky() {
   stopSky();
-  if (!ctx) return;
+  if (!ctx2d) return;
   if (!sky.particles.length) {
-    ctx.clearRect(0, 0, sky.width, sky.height);
+    ctx2d.clearRect(0, 0, sky.width, sky.height);
     return;
   }
   if (reduceMotion.matches) {
@@ -567,14 +614,11 @@ function setLoading(isLoading) {
 }
 
 // ---------- API layer ----------
-const apiKey = () => store.get(KEYS.apiKey, null) || CONFIG.demoKey;
-
 class ApiError extends Error {}
 
-async function apiGet(path, params, parentSignal) {
-  const url = new URL(path, CONFIG.base);
+async function apiGet(base, params, parentSignal) {
+  const url = new URL(base);
   Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v));
-  url.searchParams.set("appid", apiKey());
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new DOMException("Timed out", "TimeoutError")), CONFIG.requestTimeoutMs);
@@ -586,10 +630,12 @@ async function apiGet(path, params, parentSignal) {
 
   try {
     const res = await fetch(url, { signal: controller.signal });
-    if (res.status === 401) throw new ApiError("OpenWeather rejected the API key. Set your own with Skyline.setApiKey(\"…\").");
-    if (res.status === 404) throw new ApiError("No weather data for that location.");
-    if (res.status === 429) throw new ApiError("Too many requests — the free API tier is rate-limited. Try again in a minute.");
-    if (!res.ok) throw new ApiError(`The weather service returned an error (${res.status}).`);
+    if (res.status === 429) throw new ApiError("Too many requests — try again in a minute.");
+    if (!res.ok) {
+      // Open-Meteo explains 400s in a JSON `reason` field.
+      const reason = await res.json().then((j) => j?.reason, () => "");
+      throw new ApiError(reason ? `The weather service said: ${reason}` : `The weather service returned an error (${res.status}).`);
+    }
     return await res.json();
   } catch (err) {
     if (err instanceof ApiError) throw err;
@@ -603,19 +649,134 @@ async function apiGet(path, params, parentSignal) {
   }
 }
 
-const geocode = (query, signal) =>
-  apiGet("/geo/1.0/direct", { q: query, limit: 5 }, signal);
+async function geocode(query, signal) {
+  const lang = (navigator.language || "en").slice(0, 2);
+  const data = await apiGet(CONFIG.geocodeUrl, { name: query, count: 6, language: lang, format: "json" }, signal);
+  return asArray(data?.results).map((r) => ({
+    name: r.name,
+    state: r.admin1 || "",
+    country: r.country_code || "",
+    countryName: r.country || "",
+    lat: r.latitude,
+    lon: r.longitude,
+  }));
+}
 
-const reverseGeocode = (lat, lon, signal) =>
-  apiGet("/geo/1.0/reverse", { lat, lon, limit: 1 }, signal);
+// Open-Meteo has no reverse geocoder; OpenStreetMap's Nominatim is free for
+// occasional, user-triggered lookups like "use my location".
+async function reverseGeocode(lat, lon, signal) {
+  const data = await apiGet(CONFIG.reverseUrl, { lat, lon, format: "jsonv2", zoom: 10 }, signal);
+  const a = data?.address || {};
+  return {
+    name: data?.name || a.city || a.town || a.village || a.county || "",
+    country: (a.country_code || "").toUpperCase(),
+  };
+}
+
+// ---------- Data model ----------
+// Short field names → Open-Meteo variables. The same lists serve the forecast
+// and the archive; the archive answers null for what it doesn't record
+// (UV, visibility, rain chance), which the tiles report honestly.
+const HOURLY = {
+  temp: "temperature_2m", rh: "relative_humidity_2m", dew: "dew_point_2m", feels: "apparent_temperature",
+  pop: "precipitation_probability", precip: "precipitation", rain: "rain", snow: "snowfall", code: "weather_code",
+  pressure: "pressure_msl", cloud: "cloud_cover", vis: "visibility",
+  wind: "wind_speed_10m", dir: "wind_direction_10m", gust: "wind_gusts_10m", uv: "uv_index",
+};
+const DAILY = {
+  code: "weather_code", max: "temperature_2m_max", min: "temperature_2m_min",
+  feelsMax: "apparent_temperature_max", feelsMin: "apparent_temperature_min",
+  sunrise: "sunrise", sunset: "sunset", daylight: "daylight_duration", sunshine: "sunshine_duration",
+  uv: "uv_index_max", precip: "precipitation_sum", rain: "rain_sum", snow: "snowfall_sum",
+  precipHours: "precipitation_hours", pop: "precipitation_probability_max",
+  wind: "wind_speed_10m_max", gust: "wind_gusts_10m_max", dir: "wind_direction_10m_dominant",
+};
+const CURRENT = {
+  temp: "temperature_2m", rh: "relative_humidity_2m", dew: "dew_point_2m", feels: "apparent_temperature",
+  precip: "precipitation", code: "weather_code", pressure: "pressure_msl", cloud: "cloud_cover", vis: "visibility",
+  wind: "wind_speed_10m", dir: "wind_direction_10m", gust: "wind_gusts_10m", uv: "uv_index", isDay: "is_day",
+};
+const AIR_NOW = {
+  aqi: "us_aqi", pm25: "pm2_5", pm10: "pm10", o3: "ozone", no2: "nitrogen_dioxide", co: "carbon_monoxide", so2: "sulphur_dioxide",
+};
+const AIR_HOURLY = { aqi: "us_aqi", pm25: "pm2_5" };
+
+const vars = (map) => Object.values(map).join(",");
+
+function pick(source, map, i) {
+  const out = {};
+  for (const [k, api] of Object.entries(map)) {
+    const v = i === undefined ? source?.[api] : source?.[api]?.[i];
+    out[k] = isNum(v) ? v : null;
+  }
+  return out;
+}
+
+// Open-Meteo returns columns ({ time: [...], temperature_2m: [...] }); the UI wants rows.
+const rows = (block, map, tz) =>
+  asArray(block?.time).map((t, i) => ({ t, key: cityDateKey(t, tz), ...pick(block, map, i) }));
+
+function normalise(forecast, air) {
+  const tz = forecast.utc_offset_seconds || 0;
+  return {
+    tz,
+    current: forecast.current ? { t: forecast.current.time, ...pick(forecast.current, CURRENT) } : null,
+    hourly: rows(forecast.hourly, HOURLY, tz),
+    daily: rows(forecast.daily, DAILY, tz),
+    airNow: air?.current ? pick(air.current, AIR_NOW) : null,
+    air: air ? rows(air.hourly, AIR_HOURLY, air.utc_offset_seconds ?? tz) : [],
+  };
+}
+
+const weatherParams = (place) => ({
+  latitude: place.lat,
+  longitude: place.lon,
+  timezone: "auto",
+  timeformat: "unixtime",
+  wind_speed_unit: "ms",
+  hourly: vars(HOURLY),
+  daily: vars(DAILY),
+});
+
+async function fetchDay(place, key, signal) {
+  const recent = daysBetween(key, todayKey()) <= CONFIG.recentPastDays;
+  const json = await apiGet(recent ? CONFIG.forecastUrl : CONFIG.archiveUrl, { ...weatherParams(place), start_date: key, end_date: key }, signal);
+  const tz = json.utc_offset_seconds || 0;
+  const day = rows(json.daily, DAILY, tz)[0];
+  if (!day) throw new ApiError("No weather data for that date.");
+  return { tz, day, hours: rows(json.hourly, HOURLY, tz), source: recent ? "recent" : "archive" };
+}
+
+const todayKey = () => cityDateKey(Date.now() / 1000, state.data?.tz);
+const activeKey = () => state.selectedDate || todayKey();
+const lastForecastKey = () => state.data?.daily.at(-1)?.key || todayKey();
+
+// Everything one date's views need: the daily summary, its 24 hours, air
+// quality when forecast, and live "now" readings when it is today.
+function dayCtx(key) {
+  const d = state.data;
+  if (!d) return null;
+  const day = d.daily.find((x) => x.key === key);
+  if (day) {
+    return {
+      key,
+      tz: d.tz,
+      day,
+      hours: d.hourly.filter((h) => h.key === key),
+      air: d.air.filter((a) => a.key === key),
+      now: key === todayKey() ? d.current : null,
+      source: "forecast",
+    };
+  }
+  const h = state.history.get(key);
+  return h ? { key, tz: h.tz, day: h.day, hours: h.hours, air: [], now: null, source: h.source } : null;
+}
+
+const activeCtx = () => dayCtx(activeKey()) || dayCtx(todayKey()) || dayCtx(state.data?.daily[0]?.key);
 
 // ---------- Places (favorites + recents) ----------
 // Two cities can share a name inside one country, so identity is the rounded
 // coordinate pair rather than the label.
-// Labels we assign ourselves when no real place name is known — these should be
-// replaced by whatever the API reports, unlike a name the user chose.
-const GENERIC_NAMES = new Set(["Your location", "Selected location", ""]);
-
 const placeId = (p) => `${Number(p.lat).toFixed(2)},${Number(p.lon).toFixed(2)}`;
 const samePlace = (a, b) => a && b && placeId(a) === placeId(b);
 const placeLabel = (p) => `${p.name}${p.country ? ", " + p.country : ""}`;
@@ -672,12 +833,12 @@ function removePlace(place, list) {
 function renderPlaces() {
   el.placesBar.textContent = "";
 
-  const rows = [
+  const entries = [
     ...state.favorites.map((p) => ({ place: p, list: "favorites" })),
     ...state.recent.filter((p) => !isFavorite(p)).map((p) => ({ place: p, list: "recent" })),
   ];
 
-  rows.forEach(({ place, list }) => {
+  entries.forEach(({ place, list }) => {
     const chip = document.createElement("span");
     chip.className = "chip";
     if (list === "favorites") chip.classList.add("chip-fav");
@@ -710,15 +871,13 @@ async function fetchSuggestions(query) {
   }
   const seq = ++state.suggestSeq;
   try {
-    const data = await geocode(query);
+    const results = await geocode(query);
     // Ignore a slow response that a newer keystroke has already superseded.
     if (seq !== state.suggestSeq) return state.suggestions;
-    state.suggestions = asArray(data);
-    if (state.suggestions.length) renderSuggestions();
-    // OpenWeather's geocoder matches whole names, not prefixes — "new yor"
-    // returns nothing. Say so, rather than showing an empty dropdown.
-    else showSuggestionNote(`No match for “${query}” yet — try the full city name.`);
-    return state.suggestions;
+    state.suggestions = results;
+    if (results.length) renderSuggestions();
+    else showSuggestionNote(`No place matches “${query}”.`);
+    return results;
   } catch (err) {
     if (seq !== state.suggestSeq) return state.suggestions;
     state.suggestions = [];
@@ -745,11 +904,6 @@ function renderSuggestions() {
   state.activeSuggestion = -1;
   el.suggestions.textContent = "";
 
-  if (state.suggestions.length === 0) {
-    hideSuggestions();
-    return;
-  }
-
   state.suggestions.forEach((s, i) => {
     const li = document.createElement("li");
     li.setAttribute("role", "option");
@@ -762,7 +916,7 @@ function renderSuggestions() {
     primary.textContent = s.name;
     const secondary = document.createElement("span");
     secondary.className = "sub";
-    secondary.textContent = [s.state, s.country].filter(Boolean).join(", ");
+    secondary.textContent = [s.state, s.countryName || s.country].filter(Boolean).join(", ");
 
     li.append(primary, secondary);
     li.addEventListener("mousedown", (e) => e.preventDefault()); // keep focus in the input
@@ -798,10 +952,11 @@ function highlightSuggestion() {
 
 function selectSuggestion(s) {
   // Cancel the pending debounce, otherwise the last keystroke re-opens the
-  // dropdown ~300ms after the user has already picked something.
+  // dropdown after the user has already picked something.
   debouncedSuggest.cancel();
   state.suggestSeq++;
-  el.input.value = placeLabel(s);
+  el.input.value = "";
+  el.input.blur(); // drops the on-screen keyboard on phones
   hideSuggestions();
   loadWeather({ lat: s.lat, lon: s.lon, name: s.name, country: s.country });
 }
@@ -809,15 +964,20 @@ function selectSuggestion(s) {
 const debouncedSuggest = debounce((value) => fetchSuggestions(value), CONFIG.suggestDebounceMs);
 
 // ---------- Core data fetch ----------
-function cacheData(place, payload) {
-  store.set(KEYS.cache, { place, payload, fetchedAt: Date.now() });
+function cacheData(place, raw) {
+  store.set(KEYS.cache, { place, raw, fetchedAt: Date.now() });
 }
 
 function readCache(place) {
   const cached = store.get(KEYS.cache, null);
-  if (!cached || !cached.payload || !cached.place) return null;
+  if (!cached?.raw?.forecast || !cached.place) return null;
   if (place && !samePlace(cached.place, place)) return null;
   return cached;
+}
+
+function setData(raw, fetchedAt, stale) {
+  state.raw = raw;
+  state.data = { ...normalise(raw.forecast, raw.air), fetchedAt, stale };
 }
 
 async function loadWeather(rawPlace, { silent = false, pushUrl = true } = {}) {
@@ -834,57 +994,46 @@ async function loadWeather(rawPlace, { silent = false, pushUrl = true } = {}) {
   state.weatherAbort = controller;
 
   hideBanner();
+  // A new place starts on today; a refresh of the same place keeps the chosen date.
+  if (state.place && !samePlace(place, state.place)) {
+    state.selectedDate = null;
+    state.history.clear();
+  }
   state.place = place;
-  state.station = null;
-  state.selectedDay = null;
   renderPlaces();
   if (!silent) setLoading(true);
   el.refreshBtn.classList.add("loading");
 
-  const coords = { lat: place.lat, lon: place.lon };
+  const coords = { latitude: place.lat, longitude: place.lon };
 
   try {
-    // One failure shouldn't sink the others: current conditions are required,
-    // forecast and air quality are enhancements.
-    const [currentResult, forecastResult, airResult] = await Promise.allSettled([
-      apiGet("/data/2.5/weather", { ...coords, units: FETCH_UNITS }, controller.signal),
-      apiGet("/data/2.5/forecast", { ...coords, units: FETCH_UNITS }, controller.signal),
-      apiGet("/data/2.5/air_pollution", coords, controller.signal),
+    // Air quality is an enhancement: its failure shouldn't sink the forecast.
+    const [forecastResult, airResult] = await Promise.allSettled([
+      apiGet(CONFIG.forecastUrl, { ...weatherParams(place), current: vars(CURRENT), forecast_days: CONFIG.forecastDays }, controller.signal),
+      apiGet(CONFIG.airUrl, {
+        ...coords, timezone: "auto", timeformat: "unixtime", forecast_days: CONFIG.airDays,
+        current: vars(AIR_NOW), hourly: vars(AIR_HOURLY),
+      }, controller.signal),
     ]);
 
     if (controller.signal.aborted) return;
-    if (currentResult.status === "rejected") throw currentResult.reason;
+    if (forecastResult.status === "rejected") throw forecastResult.reason;
 
-    const current = currentResult.value;
-    if (!current || !asArray(current.weather).length) throw new ApiError("The weather service returned an unexpected response.");
+    const raw = { forecast: forecastResult.value, air: airResult.status === "fulfilled" ? airResult.value : null };
+    if (!raw.forecast?.current || !asArray(raw.forecast?.daily?.time).length) {
+      throw new ApiError("The weather service returned an unexpected response.");
+    }
 
-    const payload = {
-      current,
-      forecast: forecastResult.status === "fulfilled" ? forecastResult.value : null,
-      air: airResult.status === "fulfilled" ? airResult.value : null,
-    };
-
-    state.data = { ...payload, fetchedAt: Date.now(), stale: false };
-    // Keep the name the user actually picked. The current-weather endpoint
-    // names the nearest reporting station, so searching "Reykjavik" comes back
-    // as "Grímsstaðaholt" — accurate, but not what anyone searched for. Only
-    // fall back to it when we have no real name of our own.
-    state.place = normalisePlace({
-      ...place,
-      name: GENERIC_NAMES.has(place.name) || !place.name ? current.name || place.name : place.name,
-      country: place.country || current.sys?.country || "",
-    });
-    state.station = current.name && current.name !== state.place.name ? current.name : null;
-
+    setData(raw, Date.now(), false);
     render();
     saveRecent(state.place);
-    cacheData(state.place, payload);
-    if (pushUrl) syncUrl(state.place);
+    cacheData(state.place, raw);
+    if (pushUrl) syncUrl();
     scheduleRefresh();
 
-    if (!payload.forecast) {
-      showBanner("Forecast data is unavailable right now — current conditions are still live.", { tone: "info" });
-    }
+    if (!raw.air) showBanner("Air quality is unavailable right now — the forecast is still live.", { tone: "info" });
+    // A date from the URL (or chosen before this refresh) may need its own fetch.
+    if (state.selectedDate && !dayCtx(state.selectedDate)) selectDate(state.selectedDate);
   } catch (err) {
     if (err?.name === "AbortError") return; // superseded, not a failure
     const message = err instanceof ApiError ? err.message : "Something went wrong fetching the weather.";
@@ -892,8 +1041,8 @@ async function loadWeather(rawPlace, { silent = false, pushUrl = true } = {}) {
     // Falling back to the last good payload beats showing an empty dashboard.
     const cached = readCache(place);
     if (cached) {
-      state.data = { ...cached.payload, fetchedAt: cached.fetchedAt, stale: true };
       state.place = normalisePlace(cached.place);
+      setData(cached.raw, cached.fetchedAt, true);
       render();
       showBanner(`${message} Showing the last data from ${relativeTime(cached.fetchedAt)}.`, {
         tone: "info",
@@ -913,6 +1062,43 @@ async function loadWeather(rawPlace, { silent = false, pushUrl = true } = {}) {
   }
 }
 
+// Pick any date: forecast days are already loaded, other dates are fetched once
+// and kept for this place.
+async function selectDate(key) {
+  if (!state.data) return;
+  if (state.dayAbort) state.dayAbort.abort(new DOMException("Superseded", "AbortError"));
+  if (!key || key === todayKey()) key = null;
+
+  if (key && (!/^\d{4}-\d{2}-\d{2}$/.test(key) || key < CONFIG.historyStart || key > lastForecastKey())) {
+    showBanner(`Pick a date between ${formatDayKey(CONFIG.historyStart, { dateStyle: "medium" })} and ${formatDayKey(lastForecastKey(), { dateStyle: "medium" })}.`, { tone: "info" });
+    renderDateNav();
+    return;
+  }
+
+  state.selectedDate = key;
+  syncUrl();
+
+  if (key && !dayCtx(key)) {
+    const controller = new AbortController();
+    state.dayAbort = controller;
+    el.dashboard.classList.add("busy");
+    renderDateNav();
+    try {
+      state.history.set(key, await fetchDay(state.place, key, controller.signal));
+    } catch (err) {
+      if (err?.name === "AbortError") return;
+      if (state.selectedDate === key) state.selectedDate = null;
+      showBanner(err instanceof ApiError ? err.message : "Couldn't load that date.", { retry: () => selectDate(key) });
+    } finally {
+      if (state.dayAbort === controller) {
+        state.dayAbort = null;
+        el.dashboard.classList.remove("busy");
+      }
+    }
+  }
+  render();
+}
+
 function scheduleRefresh() {
   clearInterval(state.refreshTimer);
   state.refreshTimer = setInterval(() => {
@@ -921,8 +1107,10 @@ function scheduleRefresh() {
   }, CONFIG.refreshMs);
 }
 
-// ---------- URL sync (shareable / bookmarkable places) ----------
-function syncUrl(place) {
+// ---------- URL sync (shareable / bookmarkable places and dates) ----------
+function syncUrl() {
+  const place = state.place;
+  if (!place) return;
   try {
     const url = new URL(window.location.href);
     url.searchParams.set("lat", place.lat);
@@ -930,6 +1118,8 @@ function syncUrl(place) {
     url.searchParams.set("name", place.name);
     if (place.country) url.searchParams.set("country", place.country);
     else url.searchParams.delete("country");
+    if (state.selectedDate) url.searchParams.set("date", state.selectedDate);
+    else url.searchParams.delete("date");
     history.replaceState(null, "", url);
   } catch {
     /* file:// URLs can't take search params — harmless */
@@ -949,294 +1139,126 @@ function placeFromUrl() {
   return { lat, lon, name: params.get("name") || "Selected location", country: params.get("country") || "" };
 }
 
-// ---------- Derivations ----------
-// Group the 3-hour forecast slots into calendar days in the city's own zone.
-function groupByDay(forecast, tzOffset) {
-  const days = new Map();
-  asArray(forecast?.list).forEach((item) => {
-    const key = cityDateKey(item.dt, tzOffset);
-    if (!days.has(key)) days.set(key, []);
-    days.get(key).push(item);
-  });
-  return days;
-}
-
-const rangeOf = (items, extra = []) => {
-  const temps = [...items.map((s) => s.main?.temp), ...extra].filter(isNum);
-  return temps.length ? { min: Math.min(...temps), max: Math.max(...temps) } : null;
-};
-
-// The forecast endpoint only looks forward, so late in the evening "today's
-// high/low" would be computed from one or two remaining slots — technically
-// true, useless in practice. Fall back to a rolling 24-hour window and say so.
-function heroRange(current, forecast, days, tzOffset) {
-  const slots = days.get(cityDateKey(current.dt, tzOffset)) || [];
-  if (slots.length >= 4) {
-    const r = rangeOf(slots, [current.main?.temp]);
-    if (r) return { ...r, scope: "today" };
-  }
-  const next24 = asArray(forecast?.list).slice(0, 8);
-  const r = rangeOf(next24, [current.main?.temp]);
-  if (r) return { ...r, scope: "next 24h" };
-  return rangeOf([], [current.main?.temp_min, current.main?.temp_max]);
-}
-
 // ---------- Render ----------
 function render() {
-  if (!state.data?.current) return;
-  const { current, forecast, air } = state.data;
-  const tz = current.timezone || 0;
-  const w = current.weather[0] || {};
-  const days = groupByDay(forecast, tz);
+  const ctx = activeCtx();
+  if (!ctx) return;
 
-  const key = conditionKey(w.main, w.icon);
+  // The backdrop follows what's on screen: the live sky today, that day's
+  // weather (at midday) for any other date.
+  const code = ctx.now ? ctx.now.code : ctx.day.code;
+  const isDay = ctx.now ? ctx.now.isDay !== 0 : true;
+  const key = conditionKey(code, isDay);
   document.body.setAttribute("data-condition", key);
   if (sky.mode !== key) seedParticles(key);
-  applySkyTheme(w.main, w.icon, current.sys?.sunrise, current.sys?.sunset, current.dt);
+  const skyTime = ctx.now ? Date.now() / 1000 : (ctx.day.sunrise + ctx.day.sunset) / 2;
+  applySkyTheme(key, ctx.day.sunrise, ctx.day.sunset, skyTime);
 
-  renderHero(current, forecast, tz, w, days);
-  renderStats(current, forecast, air);
-  renderDailyForecast(days, current, tz);
-  renderHourly(forecast, tz, days);
+  renderHero(ctx);
+  renderDateNav();
+  renderHourly(ctx);
+  renderDaily();
+  renderTiles(ctx);
   renderFavButton();
 
   el.shareBtn.disabled = false;
   el.refreshBtn.disabled = false;
+  // Keep an open detail sheet in step with date / unit changes.
+  if (state.openTile && el.detailSheet.open) openDetail(state.openTile);
 }
 
-function renderHero(current, forecast, tz, w, days) {
-  el.cityName.textContent = state.place?.name || current.name || "—";
-  updateMeta();
+function dayTitle(key, { long = false } = {}) {
+  if (key === todayKey()) return "Today";
+  const sameYear = key.slice(0, 4) === todayKey().slice(0, 4);
+  return formatDayKey(key, {
+    weekday: long ? "long" : "short",
+    day: "numeric",
+    month: long ? "long" : "short",
+    ...(sameYear ? {} : { year: "numeric" }),
+  });
+}
 
-  el.conditionIcon.innerHTML = iconFor(w.main, w.icon);
-  el.temp.textContent = temp(current.main?.temp);
-  el.conditionLabel.textContent = w.description || "—";
-  el.feelsLike.textContent = `Feels like ${temp(current.main?.feels_like)}`;
+function renderHero(ctx) {
+  el.cityName.textContent = state.place?.name || "—";
+  updateMeta(ctx);
 
-  const range = heroRange(current, forecast, days, tz);
-  el.hiLo.textContent = range
-    ? `H ${temp(range.max)} · L ${temp(range.min)}${range.scope ? ` · ${range.scope}` : ""}`
-    : "";
+  const { now, day } = ctx;
+  const code = now ? now.code : day.code;
+  el.heroArt.innerHTML = iconFor(code, now ? now.isDay !== 0 : true);
+  el.heroArt.dataset.kind = wmo(code)[1];
 
-  renderSunArc(current, tz);
+  if (now) {
+    el.temp.textContent = temp(now.temp);
+    el.conditionLabel.textContent = wmo(now.code)[0];
+    el.feelsLike.textContent = `Feels like ${temp(now.feels)}`;
+    el.hiLo.textContent = `H ${temp(day.max)} · L ${temp(day.min)}`;
+  } else {
+    el.temp.textContent = temp(day.max);
+    el.conditionLabel.textContent = wmo(day.code)[0];
+    el.feelsLike.textContent = `Low ${temp(day.min)} · feels up to ${temp(day.feelsMax)}`;
+    el.hiLo.textContent = {
+      forecast: "Forecast high",
+      recent: "Recorded high",
+      archive: "Recorded high · ERA5 reanalysis",
+    }[ctx.source];
+  }
 }
 
 // Local wall clock + data age, refreshed on a ticker so "5 min ago" stays true.
-function updateMeta() {
-  const current = state.data?.current;
-  if (!current) return;
-  const tz = current.timezone || 0;
-  const local = shiftToCity(Date.now() / 1000, tz);
-  const clock = local.toLocaleTimeString(undefined, { timeZone: "UTC", hour: "2-digit", minute: "2-digit" });
-  const parts = [`${clock} local`];
+function updateMeta(ctx = activeCtx()) {
+  if (!ctx || !state.data) return;
+  const parts = [];
+  if (ctx.now) {
+    const local = shiftToCity(Date.now() / 1000, state.data.tz);
+    parts.push(`${local.toLocaleTimeString(undefined, { timeZone: "UTC", hour: "2-digit", minute: "2-digit" })} local`);
+  } else {
+    parts.push(dayTitle(ctx.key, { long: true }));
+  }
   if (state.place?.country) parts.push(state.place.country);
-  // Which station the reading came from, when it isn't the city itself.
-  if (state.station) parts.push(`via ${state.station}`);
   if (state.data.fetchedAt) parts.push(`updated ${relativeTime(state.data.fetchedAt)}`);
   if (state.data.stale) parts.push("cached");
   el.cityMeta.textContent = parts.join(" · ");
 }
 
-function renderSunArc(current, tz) {
-  const sunrise = current.sys?.sunrise;
-  const sunset = current.sys?.sunset;
-  const now = Math.floor(Date.now() / 1000);
-
-  el.sunriseLabel.textContent = formatCityTime(sunrise, tz);
-  el.sunsetLabel.textContent = formatCityTime(sunset, tz);
-
-  if (!isNum(sunrise) || !isNum(sunset) || sunset <= sunrise) {
-    el.sunCaption.textContent = "Polar day/night";
-    el.sunArcWrap.dataset.state = "night";
-    return;
-  }
-
-  const dayLength = sunset - sunrise;
-  const pct = Math.min(1, Math.max(0, (now - sunrise) / dayLength));
-  const isDaytime = now >= sunrise && now <= sunset;
-
-  el.sunArcWrap.dataset.state = isDaytime ? "day" : "night";
-  if (isDaytime) {
-    el.sunCaption.textContent = `${formatDuration(sunset - now)} of daylight left`;
-  } else if (now < sunrise) {
-    el.sunCaption.textContent = `Sunrise in ${formatDuration(sunrise - now)}`;
-  } else {
-    // Next sunrise is roughly one day after today's.
-    el.sunCaption.textContent = `Sunrise in ${formatDuration(sunrise + 86400 - now)}`;
-  }
-
-  const path = el.sunPath;
-  if (!path || typeof path.getTotalLength !== "function") return;
-  const point = path.getPointAtLength(path.getTotalLength() * pct);
-  el.sunDot.setAttribute("cx", point.x);
-  el.sunDot.setAttribute("cy", point.y);
+function renderDateNav() {
+  const key = activeKey();
+  const last = lastForecastKey();
+  el.dateInput.min = CONFIG.historyStart;
+  el.dateInput.max = last;
+  el.dateInput.value = key;
+  el.datePrev.disabled = key <= CONFIG.historyStart;
+  el.dateNext.disabled = key >= last;
+  el.dateToday.hidden = !state.selectedDate;
 }
 
-function renderStats(current, forecast, air) {
-  const u = unitSet();
-  const main = current.main || {};
-  const wind = current.wind || {};
-
-  el.statHumidity.textContent = isNum(main.humidity) ? `${main.humidity}%` : "--";
-  el.statHumiditySub.textContent = isNum(main.humidity)
-    ? main.humidity >= 70 ? "Humid" : main.humidity <= 30 ? "Dry" : "Comfortable"
-    : "";
-
-  el.statWind.textContent = speed(wind.speed);
-  if (isNum(wind.deg)) {
-    el.windArrow.hidden = false;
-    // The API reports the direction wind comes *from*; the arrow shows where it goes.
-    el.windArrow.style.transform = `rotate(${(wind.deg + 180) % 360}deg)`;
-    el.statWindSub.textContent = `from ${compassPoint(wind.deg)}${isNum(wind.gust) ? ` · gusts ${speed(wind.gust)}` : ""}`;
-  } else {
-    el.windArrow.hidden = true;
-    el.statWindSub.textContent = isNum(wind.gust) ? `gusts ${speed(wind.gust)}` : "";
-  }
-
-  el.statPressure.textContent = pressure(main.pressure);
-  el.statPressureSub.textContent = isNum(main.pressure)
-    ? main.pressure >= 1013 ? "Above average" : "Below average"
-    : "";
-
-  // The current-weather payload omits `visibility` in some regions — the old
-  // code divided undefined by 1000 and printed "NaN km".
-  el.statVisibility.textContent = distance(current.visibility);
-  el.statVisibilitySub.textContent = isNum(current.visibility)
-    ? current.visibility >= 10000 ? "Clear" : current.visibility >= 4000 ? "Moderate" : "Poor"
-    : "Not reported";
-
-  const aqiEntry = air?.list?.[0];
-  const aqi = aqiEntry?.main?.aqi;
-  el.statAqi.textContent = aqiLabel(aqi);
-  const pm25 = aqiEntry?.components?.pm2_5;
-  el.statAqiSub.textContent = isNum(pm25) ? `PM2.5 ${pm25.toFixed(1)} µg/m³` : air ? "" : "Unavailable";
-
-  const dew = dewPointC(main.temp, main.humidity);
-  el.statDew.textContent = temp(dew);
-  el.statDewSub.textContent = isNum(dew)
-    ? dew >= 20 ? "Muggy" : dew >= 13 ? "Sticky" : "Dry air"
-    : "";
-
-  const clouds = current.clouds?.all;
-  el.statClouds.textContent = isNum(clouds) ? `${clouds}%` : "--";
-  el.statCloudsSub.textContent = isNum(clouds)
-    ? clouds <= 10 ? "Clear sky" : clouds <= 50 ? "Partly cloudy" : clouds <= 85 ? "Mostly cloudy" : "Overcast"
-    : "";
-
-  // Rain/snow volume is only present when it is actually falling.
-  const fallen = (current.rain?.["1h"] ?? current.snow?.["1h"]);
-  const nextSlot = asArray(forecast?.list)[0];
-  const pop = isNum(nextSlot?.pop) ? Math.round(nextSlot.pop * 100) : null;
-  el.statPrecip.textContent = isNum(fallen) ? depth(fallen) : pop !== null ? `${pop}%` : "None";
-  el.statPrecipSub.textContent = isNum(fallen)
-    ? "last hour"
-    : pop !== null ? `chance in the next 3h` : `no ${u.depthLabel} reported`;
+// Night hours get moon icons; derived from that day's sunrise/sunset.
+function isDayAt(t, day) {
+  if (!day || !isNum(day.sunrise) || !isNum(day.sunset)) return true;
+  const mid = t + 1800;
+  return mid >= day.sunrise && mid < day.sunset;
 }
 
-function renderDailyForecast(days, current, tz) {
-  el.forecastStrip.textContent = "";
-  el.forecastNote.hidden = true;
-  if (!days.size) return;
-
-  const todayKey = cityDateKey(current.dt, tz);
-  const keys = [...days.keys()].sort().slice(0, 6);
-
-  keys.forEach((key) => {
-    const items = days.get(key);
-    const temps = items.map((i) => i.main?.temp).filter(isNum);
-    if (!temps.length) return;
-
-    // The slot nearest 13:00 local is the most representative for the day.
-    const representative = items.reduce((best, i) => {
-      const hour = shiftToCity(i.dt, tz).getUTCHours();
-      const bestHour = shiftToCity(best.dt, tz).getUTCHours();
-      return Math.abs(hour - 13) < Math.abs(bestHour - 13) ? i : best;
-    }, items[0]);
-    const rw = asArray(representative.weather)[0] || {};
-    const pop = Math.max(...items.map((i) => (isNum(i.pop) ? i.pop : 0)));
-
-    const card = document.createElement("button");
-    card.type = "button";
-    card.className = "forecast-day";
-    card.setAttribute("role", "listitem");
-    card.dataset.day = key;
-    if (key === state.selectedDay) card.classList.add("selected");
-
-    const dayName = document.createElement("span");
-    dayName.className = "day-name";
-    dayName.textContent = key === todayKey ? "Today" : formatDayKey(key, { weekday: "short" });
-
-    const icon = document.createElement("span");
-    icon.className = "day-icon";
-    icon.innerHTML = iconFor(rw.main, rw.icon);
-
-    const dayTemp = document.createElement("span");
-    dayTemp.className = "day-temp";
-    const hi = document.createElement("span");
-    hi.textContent = temp(Math.max(...temps));
-    const lo = document.createElement("span");
-    lo.className = "lo";
-    lo.textContent = temp(Math.min(...temps));
-    dayTemp.append(hi, document.createTextNode(" "), lo);
-
-    const popEl = document.createElement("span");
-    popEl.className = "day-pop";
-    popEl.textContent = pop >= 0.1 ? `${Math.round(pop * 100)}%` : "";
-
-    // Partial days at either end of the window have fewer than 8 slots.
-    if (items.length < 8) {
-      card.title = `${formatDayKey(key, { weekday: "long", month: "short", day: "numeric" })} — partial day (${items.length} of 8 readings)`;
-      card.classList.add("partial");
-    } else {
-      card.title = formatDayKey(key, { weekday: "long", month: "short", day: "numeric" });
-    }
-
-    card.append(dayName, icon, dayTemp, popEl);
-    card.addEventListener("click", () => selectDay(key));
-    el.forecastStrip.appendChild(card);
-  });
-
-  el.forecastNote.hidden = !el.forecastStrip.children.length;
-}
-
-function selectDay(key) {
-  state.selectedDay = state.selectedDay === key ? null : key;
-  const { current, forecast } = state.data;
-  const tz = current.timezone || 0;
-  const days = groupByDay(forecast, tz);
-  renderDailyForecast(days, current, tz);
-  renderHourly(forecast, tz, days);
-  el.hourlyScroll.scrollLeft = 0;
-}
-
-function renderHourly(forecast, tz, days) {
+function renderHourly(ctx) {
   el.hourlyStrip.textContent = "";
   el.hourlySpark.textContent = "";
 
-  const selected = state.selectedDay;
-  const items = selected
-    ? (days.get(selected) || [])
-    : asArray(forecast?.list).slice(0, 12);
-
-  el.hourlyTitle.textContent = selected
-    ? `${formatDayKey(selected, { weekday: "long", month: "short", day: "numeric" })} · 3-hourly`
-    : "Next hours";
-  el.hourlyReset.hidden = !selected;
+  const daysByKey = new Map(state.data.daily.map((d) => [d.key, d]));
+  const items = ctx.now
+    ? state.data.hourly.filter((h) => h.t > ctx.now.t - 3600).slice(0, 24)
+    : ctx.hours;
+  el.hourlyTitle.textContent = ctx.now ? "Next 24 hours" : `Hourly · ${dayTitle(ctx.key)}`;
 
   if (!items.length) {
     const empty = document.createElement("p");
     empty.className = "empty-note";
-    empty.textContent = "No forecast slots available.";
+    empty.textContent = "No hourly data available.";
     el.hourlyStrip.appendChild(empty);
     return;
   }
 
   let previousDay = null;
-  items.forEach((item) => {
-    const local = shiftToCity(item.dt, tz);
-    const dayKey = cityDateKey(item.dt, tz);
-    const iw = asArray(item.weather)[0] || {};
-
+  items.forEach((item, i) => {
+    const local = shiftToCity(item.t, ctx.tz);
     const cell = document.createElement("div");
     cell.className = "hourly-item";
     cell.setAttribute("role", "listitem");
@@ -1245,30 +1267,33 @@ function renderHourly(forecast, tz, days) {
     label.className = "hour-label";
     const clock = `${String(local.getUTCHours()).padStart(2, "0")}:00`;
     // Mark where the strip rolls over into the next day.
-    label.textContent = previousDay && previousDay !== dayKey
-      ? `${formatDayKey(dayKey, { weekday: "short" })} ${clock}`
-      : clock;
-    previousDay = dayKey;
+    label.textContent = ctx.now && i === 0
+      ? "Now"
+      : previousDay && previousDay !== item.key ? `${formatDayKey(item.key, { weekday: "short" })} ${clock}` : clock;
+    previousDay = item.key;
 
     const icon = document.createElement("span");
     icon.className = "hour-icon";
-    icon.innerHTML = iconFor(iw.main, iw.icon);
+    icon.innerHTML = iconFor(item.code, isDayAt(item.t, daysByKey.get(item.key) || ctx.day));
 
     const t = document.createElement("span");
     t.className = "hour-temp";
-    t.textContent = temp(item.main?.temp);
+    t.textContent = temp(item.temp);
 
+    // Chance of rain where the model gives one; measured amount otherwise (history).
     const pop = document.createElement("span");
     pop.className = "hour-pop";
-    const popValue = isNum(item.pop) ? Math.round(item.pop * 100) : 0;
-    if (popValue >= 10) {
-      pop.textContent = `${popValue}%`;
-      pop.dataset.level = popValue >= 70 ? "high" : popValue >= 40 ? "mid" : "low";
+    if (isNum(item.pop) && item.pop >= 10) {
+      pop.textContent = `${item.pop}%`;
+      pop.dataset.level = item.pop >= 70 ? "high" : item.pop >= 40 ? "mid" : "low";
+    } else if (!isNum(item.pop) && item.precip >= 0.1) {
+      pop.textContent = depth(item.precip);
+      pop.dataset.level = "mid";
     } else {
       pop.innerHTML = "&nbsp;";
     }
 
-    cell.title = `${clock} · ${iw.description || ""} · ${temp(item.main?.temp, { withUnit: true })}${popValue ? ` · ${popValue}% chance of precipitation` : ""}`;
+    cell.title = `${clock} · ${wmo(item.code)[0]} · ${temp(item.temp, { withUnit: true })}${isNum(item.pop) ? ` · ${item.pop}% chance of precipitation` : ""}`;
     cell.append(label, icon, t, pop);
     el.hourlyStrip.appendChild(cell);
   });
@@ -1279,7 +1304,7 @@ function renderHourly(forecast, tz, days) {
 // Measure the rendered cells rather than assuming a fixed width, so the
 // sparkline stays aligned at any font size or zoom level.
 function drawSparkline(items) {
-  const temps = items.map((i) => i.main?.temp).filter(isNum);
+  const temps = items.map((i) => i.temp).filter(isNum);
   if (temps.length < 2) return;
 
   requestAnimationFrame(() => {
@@ -1297,7 +1322,7 @@ function drawSparkline(items) {
 
     const points = cells.map((cell, i) => {
       const x = cell.offsetLeft + cell.offsetWidth / 2;
-      const value = items[i].main?.temp;
+      const value = items[i].temp;
       const y = isNum(value) ? height - pad - ((value - min) / span) * (height - pad * 2) : height / 2;
       return [x, y];
     });
@@ -1307,16 +1332,49 @@ function drawSparkline(items) {
 
     const line = points.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
     const area = `${points[0][0].toFixed(1)},${height} ${line} ${points[points.length - 1][0].toFixed(1)},${height}`;
+    el.hourlySpark.innerHTML = `<polygon class="spark-area" points="${area}"/><polyline class="spark-line" points="${line}"/>`;
+  });
+}
 
-    const fill = document.createElementNS("http://www.w3.org/2000/svg", "polygon");
-    fill.setAttribute("points", area);
-    fill.setAttribute("class", "spark-area");
+// iOS-style list: each day's low→high bar placed on the 16-day temperature range.
+function renderDaily() {
+  const days = state.data.daily;
+  const today = todayKey();
+  const current = activeKey();
+  const all = days.flatMap((d) => [d.min, d.max]).filter(isNum);
+  const lo = Math.min(...all);
+  const span = Math.max(...all) - lo || 1;
+  const at = (v) => `${(((v - lo) / span) * 100).toFixed(1)}%`;
 
-    const stroke = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
-    stroke.setAttribute("points", line);
-    stroke.setAttribute("class", "spark-line");
+  el.dailyList.textContent = "";
+  days.forEach((d) => {
+    const li = document.createElement("li");
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "day-row";
+    row.setAttribute("aria-pressed", String(d.key === current));
+    row.title = `${formatDayKey(d.key, { weekday: "long", day: "numeric", month: "long" })} · ${wmo(d.code)[0]}`;
 
-    el.hourlySpark.append(fill, stroke);
+    const nowDot = d.key === today && isNum(state.data.current?.temp)
+      ? `<i class="range-now" style="left:${at(state.data.current.temp)}"></i>` : "";
+    const bar = isNum(d.min) && isNum(d.max)
+      ? `<span class="range-fill" style="left:${at(d.min)};right:calc(100% - ${at(d.max)})"></span>${nowDot}` : "";
+
+    // Values below are numbers and our own labels, never network strings.
+    row.innerHTML = `
+      <span class="day-name">${d.key === today ? "Today" : formatDayKey(d.key, { weekday: "short" })}
+        <small>${formatDayKey(d.key, { day: "numeric", month: "short" })}</small></span>
+      <span class="day-icon">${iconFor(d.code)}</span>
+      <span class="day-pop">${isNum(d.pop) && d.pop >= 10 ? `${d.pop}%` : ""}</span>
+      <span class="day-lo">${temp(d.min)}</span>
+      <span class="range" aria-hidden="true">${bar}</span>
+      <span class="day-hi">${temp(d.max)}</span>`;
+    row.addEventListener("click", () => {
+      selectDate(d.key);
+      window.scrollTo({ top: 0, behavior: reduceMotion.matches ? "auto" : "smooth" });
+    });
+    li.appendChild(row);
+    el.dailyList.appendChild(li);
   });
 }
 
@@ -1335,6 +1393,533 @@ function renderUnitToggle() {
     btn.classList.toggle("active", on);
     btn.setAttribute("aria-pressed", String(on));
   });
+}
+
+// ---------- Tiles ----------
+const values = (items, f) => items.map((i) => i[f]).filter(isNum);
+const maxOf = (items, f) => { const v = values(items, f); return v.length ? Math.max(...v) : null; };
+const minOf = (items, f) => { const v = values(items, f); return v.length ? Math.min(...v) : null; };
+const avgOf = (items, f) => { const v = values(items, f); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; };
+const nowOr = (ctx, f, fallback) => (ctx.now && isNum(ctx.now[f]) ? ctx.now[f] : fallback);
+const hourAt = (ctx, t) => formatCityTime(t, ctx.tz);
+const nowIndex = (ctx) => (ctx.now ? ctx.hours.findIndex((h) => h.t > ctx.now.t - 3600) : -1);
+const NOT_RECORDED = { value: "--", sub: "Not recorded for this date" };
+
+// Hourly chart for the day: one entry per series ({ name, field, fmt, ...opts }).
+const hourlyChart = (ctx, series) => ({
+  labels: ctx.hours.map((h) => hourAt(ctx, h.t)),
+  marker: nowIndex(ctx),
+  series: series.map((s) => ({ ...s, values: ctx.hours.map((h) => h[s.field]) })),
+});
+
+// Each tile: tile(ctx) → { value, sub, meter?, arrow?, html?, wide? } for the grid,
+// detail(ctx) → { chart?, facts, note? } for the sheet it opens.
+const TILES = {
+  uv: {
+    label: "UV index",
+    tile(ctx) {
+      const uv = nowOr(ctx, "uv", ctx.day.uv ?? maxOf(ctx.hours, "uv"));
+      if (!isNum(uv)) return NOT_RECORDED;
+      return {
+        value: `${Math.round(uv)} · ${uvLabel(uv)}`,
+        sub: ctx.now ? `Today's max ${Math.round(ctx.day.uv ?? uv)}` : "Daily max",
+        meter: Math.min(1, uv / 11),
+      };
+    },
+    detail(ctx) {
+      const peak = ctx.hours.reduce((best, h) => (isNum(h.uv) && h.uv > (best?.uv ?? -1) ? h : best), null);
+      const burn = ctx.hours.filter((h) => h.uv >= 3);
+      return {
+        chart: peak && hourlyChart(ctx, [{ name: "UV", field: "uv", type: "bar", min: 0, max: Math.max(8, Math.ceil(peak.uv)), fmt: (v) => v.toFixed(1) }]),
+        facts: [
+          ["Max UV", peak ? `${peak.uv.toFixed(1)} (${uvLabel(peak.uv)})` : "--"],
+          ["Peak at", peak ? hourAt(ctx, peak.t) : "--"],
+          ["Sun protection", burn.length ? `${hourAt(ctx, burn[0].t)} – ${hourAt(ctx, burn.at(-1).t + 3600)}` : "Not needed"],
+        ],
+        note: "UV 3 or higher: use sunscreen, a hat and shade around midday.",
+      };
+    },
+  },
+
+  precip: {
+    label: "Precipitation",
+    tile(ctx) {
+      const d = ctx.day;
+      const total = d.precip ?? values(ctx.hours, "precip").reduce((a, b) => a + b, 0);
+      // Today: when is it next likely to rain?
+      const next = ctx.now && state.data.hourly.find((h) => h.t > ctx.now.t && (h.pop >= 50 || h.precip >= 0.5));
+      const parts = [isNum(d.pop) ? `${d.pop}% chance` : null, d.precipHours > 0 ? `${d.precipHours} h` : null];
+      return {
+        value: depth(total),
+        sub: next ? `Likely around ${hourAt(ctx, next.t)}${next.key === ctx.key ? "" : ` ${formatDayKey(next.key, { weekday: "short" })}`}`
+          : parts.filter(Boolean).join(" · ") || (ctx.source === "forecast" ? "None expected" : "None recorded"),
+      };
+    },
+    detail(ctx) {
+      const d = ctx.day;
+      const series = [{ name: "Amount", field: "precip", type: "bar", min: 0, max: Math.max(1, maxOf(ctx.hours, "precip") || 0), fmt: depth }];
+      if (values(ctx.hours, "pop").length) series.push({ name: "Chance", field: "pop", min: 0, max: 100, fmt: pct });
+      return {
+        chart: hourlyChart(ctx, series),
+        facts: [
+          ["Total", depth(d.precip)],
+          ["Rain", depth(d.rain)],
+          ["Snowfall", depth(isNum(d.snow) ? d.snow * 10 : null)], // cm → mm
+          ["Hours with precipitation", isNum(d.precipHours) ? `${d.precipHours} h` : "--"],
+          ["Max chance", pct(d.pop)],
+        ],
+      };
+    },
+  },
+
+  wind: {
+    label: "Wind",
+    tile(ctx) {
+      const w = nowOr(ctx, "wind", ctx.day.wind);
+      const g = nowOr(ctx, "gust", ctx.day.gust);
+      return {
+        value: speed(w),
+        arrow: nowOr(ctx, "dir", ctx.day.dir),
+        sub: [beaufort(w), isNum(g) ? `gusts ${speed(g)}` : null].filter(Boolean).join(" · "),
+      };
+    },
+    detail(ctx) {
+      const top = Math.max(1, maxOf(ctx.hours, "gust") ?? 0, maxOf(ctx.hours, "wind") ?? 0);
+      return {
+        chart: hourlyChart(ctx, [
+          { name: "Wind", field: "wind", min: 0, max: top, fmt: speed },
+          { name: "Gusts", field: "gust", min: 0, max: top, fmt: speed, dashed: true },
+        ]),
+        facts: [
+          ["Max wind", `${speed(ctx.day.wind)} · ${beaufort(ctx.day.wind)}`],
+          ["Max gusts", speed(ctx.day.gust)],
+          ["Dominant direction", isNum(ctx.day.dir) ? `from ${compassPoint(ctx.day.dir)} (${Math.round(ctx.day.dir)}°)` : "--"],
+          ...(ctx.now ? [["Now", `${speed(ctx.now.wind)} from ${compassPoint(ctx.now.dir)}`]] : []),
+        ],
+      };
+    },
+  },
+
+  feels: {
+    label: "Feels like",
+    tile(ctx) {
+      if (!ctx.now) return { value: temp(ctx.day.feelsMax), sub: `Range ${temp(ctx.day.feelsMin)} – ${temp(ctx.day.feelsMax)}` };
+      const diff = ctx.now.feels - ctx.now.temp;
+      return {
+        value: temp(ctx.now.feels),
+        sub: `Actual ${temp(ctx.now.temp)} · ${diff > 2 ? "humidity makes it warmer" : diff < -2 ? "wind makes it cooler" : "similar to actual"}`,
+      };
+    },
+    detail(ctx) {
+      const lo = Math.min(minOf(ctx.hours, "temp"), minOf(ctx.hours, "feels"));
+      const hi = Math.max(maxOf(ctx.hours, "temp"), maxOf(ctx.hours, "feels"));
+      return {
+        chart: hourlyChart(ctx, [
+          { name: "Feels like", field: "feels", min: lo, max: hi, fmt: temp },
+          { name: "Actual", field: "temp", min: lo, max: hi, fmt: temp, dashed: true },
+        ]),
+        facts: [
+          ["Feels like", `${temp(ctx.day.feelsMin)} – ${temp(ctx.day.feelsMax)}`],
+          ["Actual", `${temp(ctx.day.min)} – ${temp(ctx.day.max)}`],
+        ],
+        note: "Apparent temperature combines air temperature, humidity, wind and sunshine.",
+      };
+    },
+  },
+
+  humidity: {
+    label: "Humidity",
+    tile(ctx) {
+      const rh = nowOr(ctx, "rh", avgOf(ctx.hours, "rh"));
+      const dew = nowOr(ctx, "dew", avgOf(ctx.hours, "dew"));
+      if (!isNum(rh)) return NOT_RECORDED;
+      return { value: pct(rh), sub: `Dew point ${temp(dew)} · ${isNum(dew) ? dewComfort(dew) : ""}`, meter: rh / 100 };
+    },
+    detail(ctx) {
+      return {
+        chart: hourlyChart(ctx, [
+          { name: "Humidity", field: "rh", min: 0, max: 100, fmt: pct },
+          { name: "Dew point", field: "dew", fmt: temp, dashed: true },
+        ]),
+        facts: [
+          ["Average", pct(avgOf(ctx.hours, "rh"))],
+          ["Range", `${pct(minOf(ctx.hours, "rh"))} – ${pct(maxOf(ctx.hours, "rh"))}`],
+          ["Dew point", `${temp(minOf(ctx.hours, "dew"))} – ${temp(maxOf(ctx.hours, "dew"))}`],
+        ],
+        note: "Dew point is the better comfort guide: above 20° feels muggy, below 10° feels dry.",
+      };
+    },
+  },
+
+  sun: {
+    label: "Sunrise & sunset",
+    tile(ctx) {
+      const { sunrise, sunset, daylight } = ctx.day;
+      const now = Date.now() / 1000;
+      let caption = `${formatDuration(daylight || 0)} of daylight`;
+      if (!isNum(sunrise) || !isNum(sunset) || !daylight) caption = daylight >= 86000 ? "Sun up all day" : "Polar night";
+      else if (ctx.now && now < sunrise) caption = `Sunrise in ${formatDuration(sunrise - now)}`;
+      else if (ctx.now && now < sunset) caption = `${formatDuration(sunset - now)} of daylight left`;
+
+      // Dot on a semicircle: angle π at sunrise → 0 at sunset (analytic, no DOM measuring).
+      let dot = "";
+      if (ctx.now && isNum(sunrise) && sunset > sunrise) {
+        const f = Math.min(1, Math.max(0, (now - sunrise) / (sunset - sunrise)));
+        const a = Math.PI * (1 - f);
+        dot = `<circle class="sun-dot" cx="${(120 + 110 * Math.cos(a)).toFixed(1)}" cy="${(120 - 110 * Math.sin(a)).toFixed(1)}" r="6"/>`;
+      }
+      return {
+        wide: true,
+        value: caption,
+        sub: `↑ ${formatCityTime(sunrise, ctx.tz)}   ↓ ${formatCityTime(sunset, ctx.tz)}`,
+        html: `<svg class="sun-arc" viewBox="0 0 240 126" aria-hidden="true"><path d="M10 120 A110 110 0 0 1 230 120" fill="none" stroke="currentColor" stroke-opacity="0.3" stroke-width="2" stroke-dasharray="4 6"/>${dot}</svg>`,
+      };
+    },
+    detail(ctx) {
+      const d = ctx.day;
+      const days = state.data.daily;
+      const i = days.findIndex((x) => x.key === ctx.key);
+      const prev = i > 0 ? days[i - 1] : null;
+      const change = prev && isNum(d.daylight) && isNum(prev.daylight) ? d.daylight - prev.daylight : null;
+      const hours = (v) => (isNum(v) ? `${(v / 3600).toFixed(1)} h` : "--");
+      return {
+        chart: i >= 0 && {
+          labels: days.map((x) => formatDayKey(x.key, { weekday: "short" })),
+          marker: i,
+          series: [
+            { name: "Daylight", values: days.map((x) => x.daylight), min: 0, max: Math.max(...values(days, "daylight"), 1), fmt: hours },
+            { name: "Sunshine", values: days.map((x) => x.sunshine), type: "bar", min: 0, max: Math.max(...values(days, "daylight"), 1), fmt: hours },
+          ],
+        },
+        facts: [
+          ["Sunrise", formatCityTime(d.sunrise, ctx.tz)],
+          ["Sunset", formatCityTime(d.sunset, ctx.tz)],
+          ["Solar noon", isNum(d.sunrise) && isNum(d.sunset) ? formatCityTime((d.sunrise + d.sunset) / 2, ctx.tz) : "--"],
+          ["Daylight", isNum(d.daylight) ? formatDuration(d.daylight) : "--"],
+          ["Sunshine", isNum(d.sunshine) ? formatDuration(d.sunshine) : "--"],
+          ...(isNum(change) ? [["Change vs day before", `${change >= 0 ? "+" : "−"}${Math.floor(Math.abs(change) / 60)}m ${Math.round(Math.abs(change) % 60)}s`]] : []),
+        ],
+      };
+    },
+  },
+
+  aqi: {
+    label: "Air quality",
+    tile(ctx) {
+      const aqi = ctx.now ? state.data.airNow?.aqi : maxOf(ctx.air, "aqi");
+      if (!isNum(aqi)) return { value: "--", sub: ctx.now ? "Unavailable" : `Forecast covers the next ${CONFIG.airDays} days` };
+      const pm = ctx.now ? state.data.airNow?.pm25 : maxOf(ctx.air, "pm25");
+      return { value: `${Math.round(aqi)} · ${aqiLabel(aqi)}`, sub: isNum(pm) ? `PM2.5 ${pm.toFixed(1)} µg/m³` : "US AQI", meter: Math.min(1, aqi / 300) };
+    },
+    detail(ctx) {
+      const a = state.data.airNow;
+      const ug = (v) => (isNum(v) ? `${v.toFixed(1)} µg/m³` : "--");
+      return {
+        chart: ctx.air.length > 1 && {
+          labels: ctx.air.map((h) => hourAt(ctx, h.t)),
+          marker: ctx.now ? ctx.air.findIndex((h) => h.t > ctx.now.t - 3600) : -1,
+          series: [
+            { name: "US AQI", values: ctx.air.map((h) => h.aqi), min: 0, fmt: (v) => String(Math.round(v)) },
+            { name: "PM2.5", values: ctx.air.map((h) => h.pm25), min: 0, fmt: ug, dashed: true },
+          ],
+        },
+        facts: ctx.now && a
+          ? [["US AQI", `${a.aqi ?? "--"} · ${aqiLabel(a.aqi)}`], ["PM2.5", ug(a.pm25)], ["PM10", ug(a.pm10)],
+            ["Ozone (O₃)", ug(a.o3)], ["Nitrogen dioxide (NO₂)", ug(a.no2)], ["Carbon monoxide (CO)", ug(a.co)], ["Sulphur dioxide (SO₂)", ug(a.so2)]]
+          : [["Max US AQI", isNum(maxOf(ctx.air, "aqi")) ? `${maxOf(ctx.air, "aqi")} · ${aqiLabel(maxOf(ctx.air, "aqi"))}` : "--"], ["Max PM2.5", ug(maxOf(ctx.air, "pm25"))]],
+        note: `Modelled by CAMS. The air-quality forecast covers ${CONFIG.airDays} days; there is no archive for past dates.`,
+      };
+    },
+  },
+
+  pressure: {
+    label: "Pressure",
+    tile(ctx) {
+      const p = nowOr(ctx, "pressure", avgOf(ctx.hours, "pressure"));
+      if (!isNum(p)) return NOT_RECORDED;
+      // Trend over the next 3 hours today, across the whole day otherwise.
+      const hours = ctx.now ? state.data.hourly.filter((h) => h.t > ctx.now.t - 3600).slice(0, 4) : ctx.hours;
+      const delta = (hours.at(-1)?.pressure ?? p) - (hours[0]?.pressure ?? p);
+      return { value: pressure(p), sub: delta > 1 ? "Rising" : delta < -1 ? "Falling" : "Steady" };
+    },
+    detail(ctx) {
+      return {
+        chart: hourlyChart(ctx, [{ name: "Pressure", field: "pressure", fmt: pressure }]),
+        facts: [["Lowest", pressure(minOf(ctx.hours, "pressure"))], ["Highest", pressure(maxOf(ctx.hours, "pressure"))]],
+        note: "Falling pressure often brings cloud and rain; rising pressure, settled weather. Sea-level adjusted.",
+      };
+    },
+  },
+
+  visibility: {
+    label: "Visibility",
+    tile(ctx) {
+      const v = nowOr(ctx, "vis", minOf(ctx.hours, "vis"));
+      if (!isNum(v)) return NOT_RECORDED;
+      return { value: distance(v), sub: `${visibilityLabel(v)}${ctx.now ? "" : " · lowest"}` };
+    },
+    detail(ctx) {
+      return {
+        chart: values(ctx.hours, "vis").length && hourlyChart(ctx, [{ name: "Visibility", field: "vis", min: 0, fmt: distance }]),
+        facts: [["Lowest", distance(minOf(ctx.hours, "vis"))], ["Highest", distance(maxOf(ctx.hours, "vis"))]],
+      };
+    },
+  },
+
+  clouds: {
+    label: "Cloud cover",
+    tile(ctx) {
+      const c = nowOr(ctx, "cloud", avgOf(ctx.hours, "cloud"));
+      if (!isNum(c)) return NOT_RECORDED;
+      return { value: pct(c), sub: `${cloudLabel(c)}${isNum(ctx.day.sunshine) ? ` · ${formatDuration(ctx.day.sunshine)} sun` : ""}`, meter: c / 100 };
+    },
+    detail(ctx) {
+      return {
+        chart: hourlyChart(ctx, [{ name: "Cloud cover", field: "cloud", type: "bar", min: 0, max: 100, fmt: pct }]),
+        facts: [["Average", pct(avgOf(ctx.hours, "cloud"))], ["Sunshine", isNum(ctx.day.sunshine) ? formatDuration(ctx.day.sunshine) : "--"]],
+      };
+    },
+  },
+
+  moon: {
+    label: "Moon",
+    tile(ctx) {
+      const m = moonPhase(ctx.now ? Date.now() / 1000 : ctx.day.t + 43200);
+      return { value: m.name, sub: `${Math.round(m.illumination * 100)}% illuminated`, html: `<span class="moon-glyph" aria-hidden="true">${m.emoji}</span>` };
+    },
+    detail(ctx) {
+      const m = moonPhase(ctx.now ? Date.now() / 1000 : ctx.day.t + 43200);
+      const date = (unix) => formatDayKey(cityDateKey(unix, ctx.tz), { weekday: "short", day: "numeric", month: "short" });
+      return {
+        facts: [
+          ["Phase", `${m.emoji} ${m.name}`],
+          ["Illumination", `${Math.round(m.illumination * 100)}%`],
+          ["Moon age", `${m.age.toFixed(1)} days`],
+          ["Next full moon", date(m.nextFull)],
+          ["Next new moon", date(m.nextNew)],
+        ],
+        note: "Calculated from the mean lunar cycle — accurate to within about a day.",
+      };
+    },
+  },
+};
+
+function loadTiles() {
+  const saved = asArray(store.get(KEYS.tiles, [])).filter((t) => TILES[t?.id]);
+  const seen = new Set(saved.map((t) => t.id));
+  // Tiles added in a later version append to the saved order, switched on.
+  state.tiles = [
+    ...saved.map((t) => ({ id: t.id, on: t.on !== false })),
+    ...Object.keys(TILES).filter((id) => !seen.has(id)).map((id) => ({ id, on: true })),
+  ];
+}
+
+function saveTiles() {
+  store.set(KEYS.tiles, state.tiles);
+  if (state.data) renderTiles(activeCtx());
+}
+
+const ARROW = `<svg class="wind-arrow" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 20V5M12 4l-5 5M12 4l5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+
+function renderTiles(ctx) {
+  if (!ctx) return;
+  el.tiles.textContent = "";
+  state.tiles.filter((t) => t.on).forEach(({ id }) => {
+    const def = TILES[id];
+    const out = def.tile(ctx);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `tile glass${out.wide ? " tile-wide" : ""}`;
+    btn.setAttribute("aria-haspopup", "dialog");
+    // The wind API reports where wind comes *from*; the arrow shows where it goes.
+    const arrow = isNum(out.arrow) ? ARROW.replace("<svg", `<svg style="transform:rotate(${(out.arrow + 180) % 360}deg)"`) : "";
+    const meter = isNum(out.meter) ? `<span class="meter" style="--p:${out.meter.toFixed(3)}"></span>` : "";
+    btn.innerHTML = `<span class="tile-label">${def.label}</span>${out.html || ""}
+      <span class="tile-value">${out.value}${arrow}</span>${meter}
+      <span class="tile-sub">${out.sub}</span>`;
+    btn.addEventListener("click", () => openDetail(id));
+    el.tiles.appendChild(btn);
+  });
+}
+
+// ---------- Charts & sheets ----------
+// One hand-rolled SVG chart covers every detail sheet: lines and bars over a
+// shared x axis, each series on its own y scale unless min/max are given, plus
+// a scrubbable readout (drag on touch, hover with a mouse).
+function drawChart(root, { labels, series, marker = -1 }) {
+  const host = root.querySelector(".chart-host");
+  const readout = root.querySelector(".chart-readout");
+  const legend = root.querySelector(".chart-legend");
+  const n = labels.length;
+  if (!n) {
+    host.textContent = "No data for this date.";
+    return;
+  }
+
+  const W = Math.max(260, host.clientWidth);
+  const H = 180;
+  const top = 18;
+  const plotH = H - top - 24;
+  const band = W / n;
+  const x = (i) => band * (i + 0.5);
+
+  const scaled = series.map((s) => {
+    const v = s.values.filter(isNum);
+    let lo = s.min ?? (v.length ? Math.min(...v) : 0);
+    let hi = s.max ?? (v.length ? Math.max(...v) : 1);
+    if (hi - lo < 1e-9) { hi += 1; if (s.min === undefined) lo -= 1; }
+    return { ...s, lo, hi, y: (val) => top + (1 - (val - lo) / (hi - lo)) * plotH };
+  });
+
+  let svg = [0, 0.5, 1].map((f) => `<line class="grid" x1="0" x2="${W}" y1="${top + f * plotH}" y2="${top + f * plotH}"/>`).join("");
+  const s0 = scaled[0];
+  svg += `<text class="axis" x="2" y="${top - 5}">${s0.fmt(s0.hi)}</text>`;
+  const step = Math.ceil(n / Math.max(2, Math.floor(W / 60)));
+  labels.forEach((l, i) => {
+    // Pin the first label to the left edge so it isn't clipped.
+    if (i % step === 0) svg += `<text class="axis" x="${i === 0 ? 0 : x(i)}" y="${H - 6}" text-anchor="${i === 0 ? "start" : "middle"}">${l}</text>`;
+  });
+  if (marker >= 0) svg += `<line class="marker" x1="${x(marker)}" x2="${x(marker)}" y1="${top}" y2="${top + plotH}"/>`;
+
+  scaled.forEach((s, si) => {
+    if (s.type === "bar") {
+      const bw = Math.max(2, band * 0.6);
+      s.values.forEach((v, i) => {
+        if (!isNum(v) || v <= s.lo) return;
+        const y = s.y(Math.min(v, s.hi));
+        svg += `<rect class="bar s${si}" x="${(x(i) - bw / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${(top + plotH - y).toFixed(1)}" rx="2"/>`;
+      });
+      return;
+    }
+    let d = "";
+    let pen = false;
+    s.values.forEach((v, i) => {
+      if (!isNum(v)) { pen = false; return; }
+      d += `${pen ? "L" : "M"}${x(i).toFixed(1)},${s.y(v).toFixed(1)}`;
+      pen = true;
+    });
+    svg += `<path class="line s${si}${s.dashed ? " dashed" : ""}" d="${d}"/>`;
+  });
+  svg += `<line class="guide" x1="-9" x2="-9" y1="${top}" y2="${top + plotH}"/>`;
+
+  host.innerHTML = `<svg class="chart" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${series.map((s) => s.name).join(" and ")} chart">${svg}</svg>`;
+  legend.innerHTML = scaled.map((s, si) => `<span class="legend-item"><i class="swatch s${si}${s.type === "bar" ? " bar" : ""}"></i>${s.name}</span>`).join("");
+
+  const chart = host.firstElementChild;
+  const guide = chart.querySelector(".guide");
+  const show = (i) => {
+    readout.textContent = `${labels[i]} · ${scaled.map((s) => `${s.name} ${isNum(s.values[i]) ? s.fmt(s.values[i]) : "--"}`).join(" · ")}`;
+    guide.setAttribute("x1", x(i));
+    guide.setAttribute("x2", x(i));
+  };
+  const scrub = (e) => {
+    const r = chart.getBoundingClientRect();
+    show(Math.min(n - 1, Math.max(0, Math.floor(((e.clientX - r.left) / r.width) * n))));
+  };
+  chart.addEventListener("pointerdown", scrub);
+  chart.addEventListener("pointermove", scrub);
+
+  // Start on "now", else on the series' peak.
+  const firstVals = scaled[0].values;
+  show(marker >= 0 ? marker : Math.max(0, firstVals.indexOf(Math.max(...firstVals.filter(isNum)))));
+}
+
+function openDetail(id) {
+  const ctx = activeCtx();
+  const def = TILES[id];
+  if (!ctx || !def) return;
+  const tile = def.tile(ctx);
+  const out = def.detail(ctx);
+  state.openTile = id;
+
+  el.detailTitle.textContent = def.label;
+  el.detailDay.textContent = dayTitle(ctx.key);
+  el.detailPrev.disabled = el.datePrev.disabled;
+  el.detailNext.disabled = el.dateNext.disabled;
+
+  const facts = out.facts.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join("");
+  el.detailBody.innerHTML = `
+    <div class="detail-hero"><span class="detail-value">${tile.value}</span><span class="detail-sub">${tile.sub}</span></div>
+    ${out.chart ? `<p class="chart-readout" aria-live="polite"></p><div class="chart-host"></div><div class="chart-legend"></div>` : ""}
+    <dl class="facts">${facts}</dl>
+    ${out.note ? `<p class="detail-note">${out.note}</p>` : ""}`;
+
+  if (!el.detailSheet.open) el.detailSheet.showModal();
+  // After showModal, so the chart can measure the sheet's width.
+  if (out.chart) drawChart(el.detailBody, out.chart);
+}
+
+// Tile editor: checkbox to show/hide, arrows or drag handle to reorder.
+function renderTilesEditor(focus) {
+  el.tilesEditor.textContent = "";
+  state.tiles.forEach((t, i) => {
+    const li = document.createElement("li");
+    li.className = "editor-row";
+    li.dataset.id = t.id;
+
+    const handle = document.createElement("span");
+    handle.className = "drag-handle";
+    handle.textContent = "⋮⋮";
+    handle.setAttribute("aria-hidden", "true");
+    handle.addEventListener("pointerdown", (e) => startDrag(e, li));
+
+    const label = document.createElement("label");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = t.on;
+    box.addEventListener("change", () => {
+      t.on = box.checked;
+      saveTiles();
+    });
+    label.append(box, ` ${TILES[t.id].label}`);
+
+    const move = (dir, text) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "icon-btn";
+      b.textContent = text;
+      b.dataset.dir = dir;
+      b.setAttribute("aria-label", `Move ${TILES[t.id].label} ${dir < 0 ? "up" : "down"}`);
+      b.disabled = i + dir < 0 || i + dir >= state.tiles.length;
+      b.addEventListener("click", () => {
+        const j = i + dir;
+        [state.tiles[i], state.tiles[j]] = [state.tiles[j], state.tiles[i]];
+        saveTiles();
+        renderTilesEditor({ id: t.id, dir });
+      });
+      return b;
+    };
+
+    li.append(handle, label, move(-1, "↑"), move(1, "↓"));
+    el.tilesEditor.appendChild(li);
+  });
+  // Keep keyboard focus on the arrow that was pressed, now in the tile's new row.
+  if (focus) el.tilesEditor.querySelector(`[data-id="${focus.id}"] [data-dir="${focus.dir}"]:not(:disabled)`)?.focus();
+}
+
+function startDrag(e, li) {
+  e.preventDefault();
+  const handle = e.currentTarget;
+  handle.setPointerCapture(e.pointerId);
+  li.classList.add("dragging");
+  const move = (ev) => {
+    const over = document.elementFromPoint(ev.clientX, ev.clientY)?.closest(".editor-row");
+    if (!over || over === li || over.parentNode !== el.tilesEditor) return;
+    const rowsNow = [...el.tilesEditor.children];
+    el.tilesEditor.insertBefore(li, rowsNow.indexOf(li) < rowsNow.indexOf(over) ? over.nextSibling : over);
+  };
+  const end = () => {
+    handle.removeEventListener("pointermove", move);
+    handle.removeEventListener("pointerup", end);
+    handle.removeEventListener("pointercancel", end);
+    const order = [...el.tilesEditor.children].map((r) => r.dataset.id);
+    state.tiles.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
+    saveTiles();
+    renderTilesEditor();
+  };
+  handle.addEventListener("pointermove", move);
+  handle.addEventListener("pointerup", end);
+  handle.addEventListener("pointercancel", end);
 }
 
 // ---------- Events ----------
@@ -1387,7 +1972,7 @@ el.form.addEventListener("submit", async (e) => {
 
 // Press "/" anywhere to jump to the search box.
 document.addEventListener("keydown", (e) => {
-  if (e.key === "/" && !/^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName)) {
+  if (e.key === "/" && !/^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName) && !document.querySelector("dialog[open]")) {
     e.preventDefault();
     el.input.focus();
     el.input.select();
@@ -1404,16 +1989,12 @@ el.locateBtn.addEventListener("click", () => {
     async (pos) => {
       const { latitude, longitude } = pos.coords;
       try {
-        // A failed reverse geocode shouldn't block the weather — the old code
-        // had no catch here, so it threw an unhandled rejection instead.
+        // A failed reverse geocode shouldn't block the weather.
         let name = "Your location";
         let country = "";
         try {
-          const place = asArray(await reverseGeocode(latitude, longitude))[0];
-          if (place?.name) {
-            name = place.name;
-            country = place.country || "";
-          }
+          const place = await reverseGeocode(latitude, longitude);
+          if (place.name) ({ name, country } = place);
         } catch {
           /* keep the generic label */
         }
@@ -1441,8 +2022,7 @@ el.unitToggle.addEventListener("click", (e) => {
   state.unit = button.dataset.unit;
   store.set(KEYS.unit, state.unit);
   renderUnitToggle();
-  // Everything is stored in metric, so this is a pure re-render — no re-fetch,
-  // no loading skeleton.
+  // Everything is stored in metric, so this is a pure re-render — no re-fetch.
   if (state.data) render();
 });
 
@@ -1450,8 +2030,17 @@ el.favBtn.addEventListener("click", () => toggleFavorite(state.place));
 
 el.shareBtn.addEventListener("click", async () => {
   if (!state.place) return;
-  syncUrl(state.place);
+  syncUrl();
   const link = window.location.href;
+  // Native share sheet on phones; clipboard on desktop.
+  if (navigator.share) {
+    try {
+      await navigator.share({ title: `Weather in ${placeLabel(state.place)}`, url: link });
+      return;
+    } catch (err) {
+      if (err?.name === "AbortError") return; // user closed the sheet
+    }
+  }
   try {
     await navigator.clipboard.writeText(link);
     showBanner(`Link to ${placeLabel(state.place)} copied to your clipboard.`, { tone: "success" });
@@ -1464,8 +2053,36 @@ el.refreshBtn.addEventListener("click", () => {
   if (state.place) loadWeather(state.place, { silent: true, pushUrl: false });
 });
 
-el.hourlyReset.addEventListener("click", () => {
-  if (state.selectedDay) selectDay(state.selectedDay);
+const stepDate = (days) => selectDate(shiftKey(activeKey(), days));
+el.datePrev.addEventListener("click", () => stepDate(-1));
+el.dateNext.addEventListener("click", () => stepDate(1));
+el.detailPrev.addEventListener("click", () => stepDate(-1));
+el.detailNext.addEventListener("click", () => stepDate(1));
+el.dateToday.addEventListener("click", () => selectDate(null));
+el.dateInput.addEventListener("change", () => {
+  if (el.dateInput.value) selectDate(el.dateInput.value);
+});
+
+el.editTiles.addEventListener("click", () => {
+  renderTilesEditor();
+  el.tilesSheet.showModal();
+});
+el.tilesReset.addEventListener("click", () => {
+  store.remove(KEYS.tiles);
+  loadTiles();
+  saveTiles();
+  renderTilesEditor();
+});
+
+// Close buttons, plus a tap on the dimmed backdrop (the dialog element itself —
+// its content lives in .sheet-inner).
+document.querySelectorAll("dialog.sheet").forEach((dialog) => {
+  dialog.addEventListener("click", (e) => {
+    if (e.target === dialog || e.target.closest("[data-close]")) dialog.close();
+  });
+});
+el.detailSheet.addEventListener("close", () => {
+  state.openTile = null;
 });
 
 el.statusRetry.addEventListener("click", () => {
@@ -1476,7 +2093,10 @@ el.statusRetry.addEventListener("click", () => {
 
 el.statusDismiss.addEventListener("click", hideBanner);
 
-window.addEventListener("resize", debounce(resizeCanvas, 150));
+window.addEventListener("resize", debounce(() => {
+  resizeCanvas();
+  if (state.data) renderHourly(activeCtx()); // re-measure the sparkline
+}, 150));
 reduceMotion.addEventListener("change", startSky);
 
 document.addEventListener("visibilitychange", () => {
@@ -1485,7 +2105,7 @@ document.addEventListener("visibilitychange", () => {
     return;
   }
   startSky();
-  // Catch up after the tab has been in the background for a while.
+  // Catch up after the tab (or the home-screen app) has been in the background.
   if (state.place && state.data && Date.now() - state.data.fetchedAt > CONFIG.refreshMs) {
     loadWeather(state.place, { silent: true, pushUrl: false });
   }
@@ -1499,43 +2119,88 @@ window.addEventListener("offline", () => {
   showBanner("You're offline — showing the last data Skyline loaded.", { tone: "info" });
 });
 
-// ---------- Public helper (so a fork can use its own key) ----------
+// ---------- Install as an app (Android prompt / iOS hint) ----------
+const isStandalone = () => window.matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+let installPrompt = null;
+
+function showInstall(text, canPrompt) {
+  if (isStandalone() || store.get(KEYS.installDismissed, false)) return;
+  el.installText.textContent = text;
+  el.installBtn.hidden = !canPrompt;
+  el.installBanner.hidden = false;
+}
+
+// Chrome / Edge / Samsung Internet (Android and desktop) fire this when installable.
+window.addEventListener("beforeinstallprompt", (e) => {
+  e.preventDefault();
+  installPrompt = e;
+  showInstall("Install Skyline as an app on this device.", true);
+});
+
+el.installBtn.addEventListener("click", async () => {
+  if (!installPrompt) return;
+  installPrompt.prompt();
+  await installPrompt.userChoice.catch(() => null);
+  installPrompt = null;
+  el.installBanner.hidden = true;
+});
+
+el.installDismiss.addEventListener("click", () => {
+  el.installBanner.hidden = true;
+  store.set(KEYS.installDismissed, true);
+});
+
+// iOS Safari has no install prompt — it has to be added from the share sheet.
+const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+if (isIos) showInstall("Install Skyline: tap the Share button, then “Add to Home Screen”.", false);
+
+// ---------- Public helpers ----------
 window.Skyline = {
-  setApiKey(key) {
-    if (typeof key !== "string" || key.trim().length < 8) {
-      console.warn("Skyline.setApiKey: pass your OpenWeather API key as a string.");
-      return;
-    }
-    store.set(KEYS.apiKey, key.trim());
-    if (state.place) loadWeather(state.place);
-    else console.info("Skyline: API key saved.");
-  },
-  clearApiKey() {
-    store.remove(KEYS.apiKey);
-  },
   reset() {
     Object.values(KEYS).forEach(store.remove);
     location.reload();
+  },
+  // Sanity checks for the pure helpers — run Skyline.selfTest() in the console.
+  selfTest() {
+    const assert = (ok, msg) => { if (!ok) throw new Error(`selfTest: ${msg}`); };
+    assert(moonPhase(Date.UTC(2024, 0, 25, 17, 54) / 1000).name === "Full moon", "full moon 2024-01-25");
+    assert(moonPhase(Date.UTC(2024, 0, 11, 11, 57) / 1000).name === "New moon", "new moon 2024-01-11");
+    assert(shiftKey("2024-02-28", 1) === "2024-02-29" && shiftKey("2024-03-01", -1) === "2024-02-29", "leap-day shifts");
+    assert(daysBetween("2024-01-01", "2024-03-01") === 60, "daysBetween");
+    assert(cityDateKey(Date.UTC(2024, 0, 1, 20) / 1000, 5 * 3600) === "2024-01-02", "city date rolls over by offset");
+    assert(conditionKey(0, false) === "clear-night" && conditionKey(95) === "thunderstorm" && conditionKey(12345) === "clouds", "WMO mapping");
+    assert(beaufort(0.2) === "Calm" && beaufort(40) === "Hurricane force", "Beaufort ends");
+    const r = rows({ time: [0, 3600], temperature_2m: [1, null] }, { temp: "temperature_2m" }, 0);
+    assert(r.length === 2 && r[0].temp === 1 && r[1].temp === null && r[0].key === "1970-01-01", "column → row pivot");
+    return "all passed";
   },
 };
 
 // ---------- Init ----------
 (function init() {
+  // Leftovers from the OpenWeather version.
+  store.remove("skyline:cache");
+  store.remove("skyline:apiKey");
+
   const storedUnit = store.get(KEYS.unit, "metric");
   state.unit = UNITS[storedUnit] ? storedUnit : "metric";
   state.recent = asArray(store.get(KEYS.recent, [])).filter((r) => isNum(Number(r?.lat)) && isNum(Number(r?.lon)) && r?.name);
   state.favorites = asArray(store.get(KEYS.favorites, [])).filter((f) => isNum(Number(f?.lat)) && isNum(Number(f?.lon)) && f?.name);
+  loadTiles();
 
   renderUnitToggle();
   renderPlaces();
   resizeCanvas();
+
+  const urlDate = new URLSearchParams(window.location.search).get("date");
+  if (urlDate && /^\d{4}-\d{2}-\d{2}$/.test(urlDate)) state.selectedDate = urlDate;
 
   // Show cached data immediately, then refresh — the dashboard is never blank.
   const target = placeFromUrl() || state.favorites[0] || state.recent[0] || { lat: 22.5726, lon: 88.3639, name: "Kolkata", country: "IN" };
   const cached = readCache(target);
   if (cached) {
     state.place = normalisePlace(cached.place);
-    state.data = { ...cached.payload, fetchedAt: cached.fetchedAt, stale: true };
+    setData(cached.raw, cached.fetchedAt, true);
     render();
     loadWeather(target, { silent: true });
   } else {
@@ -1545,9 +2210,9 @@ window.Skyline = {
   // Keep "updated 4 min ago", the local clock and the sun dot honest.
   clearInterval(state.tickTimer);
   state.tickTimer = setInterval(() => {
-    if (document.hidden || !state.data?.current) return;
+    if (document.hidden || !state.data) return;
     updateMeta();
-    renderSunArc(state.data.current, state.data.current.timezone || 0);
+    if (!state.selectedDate) renderTiles(activeCtx());
   }, 30000);
 
   if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {

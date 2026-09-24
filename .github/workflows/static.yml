@@ -39,7 +39,7 @@ jobs:
         # of the site and shouldn't be served at the Pages URL.
         run: |
           mkdir _site
-          cp index.html style.css script.js sw.js manifest.webmanifest icon.svg favicon.svg _site/
+          cp index.html style.css script.js sw.js manifest.webmanifest icon.svg favicon.svg icon-192.png icon-512.png apple-touch-icon.png _site/
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:

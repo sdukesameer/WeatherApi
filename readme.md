@@ -1,51 +1,54 @@
 # Skyline — Weather Dashboard
 
-A live weather dashboard built with vanilla HTML, CSS and JavaScript. Search any city (or use your current location) to see current conditions, an hourly and 5-day forecast, air quality, and a sunrise-to-sunset day tracker — all wrapped in a glassmorphic UI that shifts its colour palette and ambient sky animation to match the real weather.
+A live weather dashboard and installable phone app built with vanilla HTML, CSS and JavaScript. Search any city (or use your current location) to see live conditions, a 24-hour strip, a 16-day forecast, and tappable detail tiles with charts — for today, any forecast day, or any past date back to 1940. The glassmorphic UI shifts its colour palette and ambient sky animation to match the weather on screen.
 
-> Originally started as a simple college project (single API call, static card). Rebuilt in 2026 with a real dashboard layout, more of the OpenWeather API surface, and a UI that reacts to live data instead of just displaying it.
+> Originally a simple college project (single API call, static card). Rebuilt in 2026 on Open-Meteo: no API key, true hourly data, 16-day forecasts and 85 years of history.
 
 ## Features
 
-- **City search with autocomplete** — debounced, keyboard-navigable suggestions from OpenWeather's Geocoding API, with request sequencing so a slow response can't overwrite a newer one.
-- **"Use my location"** — one-tap geolocation with reverse geocoding for the place name.
-- **Current conditions** — temperature, feels-like, high/low, humidity, wind (with direction and gusts), pressure, visibility, dew point, cloud cover and precipitation.
-- **Air quality index** — from the Air Pollution API, with the PM2.5 reading behind it.
-- **Sunrise → sunset tracker** — an arc widget plotting the current time between sunrise and sunset, plus how much daylight is left (or how long until sunrise).
-- **5-day forecast + next-36-hours strip** — built from the 3-hour forecast endpoint, grouped by the city's own calendar day. Tap any day to break it down into its 3-hourly slots.
-- **Temperature sparkline** — drawn across the hourly strip from measured cell positions, so it stays aligned at any zoom level.
-- **Precipitation probability** — per 3-hour slot and per day.
-- **Weather-reactive UI** — the background gradient, glass tint and canvas particle layer (rain, snow, twinkling stars, lightning) all follow the current condition and time of day.
-- **°C / °F toggle** — instant, with no extra API calls: data is fetched once in metric and converted at render time. Imperial mode also switches to mph, miles and inHg.
-- **Saved places and recent searches** — persisted in `localStorage`, each removable.
-- **Shareable links** — the current place is reflected in the URL, so a city can be bookmarked or shared.
-- **Offline-tolerant** — a service worker caches the app shell, and the last successful payload is replayed with a "cached" note if a request fails.
-- **Auto-refresh** every 10 minutes, on tab focus, and when the connection returns.
-- Fully responsive, keyboard-accessible (`/` focuses search), and respects `prefers-reduced-motion`.
+- **Install as an app (iOS & Android)** — a PWA with PNG icons, standalone display and safe-area padding for notches. Android/Chrome shows an *Install* button; on iOS the app explains *Share → Add to Home Screen*.
+- **Any date, 1940 → +16 days** — ‹ › buttons or a native date picker. Forecast days come from the loaded data; the last ~90 days use the forecast API's recent past; older dates use the ERA5 reanalysis archive. The chosen date is kept in the URL.
+- **Hero** — animated condition icon, temperature, feels-like, today's high/low (or the chosen day's summary).
+- **Next 24 hours** — true hourly steps with a temperature sparkline and chance of rain.
+- **16-day forecast** — iOS-style list with each day's low→high bar placed on the full 16-day range, and a "now" dot on today. Tap a day to switch the whole dashboard to it.
+- **Detail tiles** — UV index, precipitation, wind, feels like, humidity & dew point, sunrise/sunset arc, air quality (US AQI + pollutants), pressure trend, visibility, cloud cover and moon phase. Tap any tile for a bottom sheet with an hourly chart (drag to scrub values), key facts, and ‹ › to step through days without closing it.
+- **Customisable tiles** — *Edit tiles* to show/hide, drag or arrow-key reorder; saved per device.
+- **City search with autocomplete** — Open-Meteo geocoding matches prefixes (`new yor` → New York); debounced, keyboard-navigable, with request sequencing.
+- **"Use my location"** — geolocation with OpenStreetMap reverse geocoding for the place name.
+- **Weather-reactive UI** — gradient, glass tint and canvas particles (rain, snow, stars, lightning) follow the condition and time of day; text contrast is computed from the live backdrop.
+- **°C / °F toggle** — instant, no refetch: data is fetched once in metric and converted at render time (mph, miles, inHg too).
+- **Saved places, recent searches, native share sheet** on phones (clipboard on desktop).
+- **Offline-tolerant** — service worker caches the app shell; the last successful payload is replayed with a "cached" note.
+- **Auto-refresh** every 10 minutes, on focus, and when the connection returns. Keyboard-accessible (`/` focuses search), respects `prefers-reduced-motion`.
 
-## Tech stack
+## Data sources
 
-Plain HTML, CSS and JavaScript — no frameworks, no build step. The point of this rebuild was to show what's achievable with the fundamentals done well, not to add tooling for its own sake.
+All free and keyless — nothing secret ships in the client.
 
-- **Fonts:** Space Grotesk (display), Inter (body), JetBrains Mono (data/labels)
-- **APIs:** [OpenWeather](https://openweathermap.org/api) — Current Weather, 5 Day / 3 Hour Forecast, Geocoding, Air Pollution (all on the free tier)
-- **Rendering:** a `<canvas>` layer for ambient particles, sitting behind a glassmorphic layout built with `backdrop-filter`
+| What | API |
+|---|---|
+| Forecast (current, hourly, 16 daily) + recent past | [Open-Meteo Forecast](https://open-meteo.com/en/docs) |
+| Dates older than ~90 days | [Open-Meteo Historical (ERA5)](https://open-meteo.com/en/docs/historical-weather-api) |
+| Air quality (US AQI, PM2.5, PM10, O₃, NO₂, CO, SO₂), 5 days | [Open-Meteo Air Quality (CAMS)](https://open-meteo.com/en/docs/air-quality-api) |
+| City search | [Open-Meteo Geocoding](https://open-meteo.com/en/docs/geocoding-api) |
+| Reverse geocoding for "my location" | [Nominatim / OpenStreetMap](https://nominatim.org/) |
+
+Open-Meteo is free for **non-commercial** use (data CC BY 4.0 — the footer carries the attribution). Commercial use needs their paid plan.
 
 ## Project structure
 
 ```text
 WeatherApi/
-├── index.html              # markup + structure
-├── style.css               # design tokens, surface themes, layout, animations
-├── script.js               # API layer, state, rendering, canvas particles
+├── index.html              # markup + dialogs (tile detail, tile editor)
+├── style.css               # design tokens, surface themes, layout, charts, sheets
+├── script.js               # API layer, data model, rendering, tiles, charts, canvas
 ├── sw.js                   # service worker (app-shell cache)
 ├── manifest.webmanifest    # installable PWA metadata
-├── icon.svg, favicon.svg   # app icons
+├── icon-192.png, icon-512.png, apple-touch-icon.png, icon.svg, favicon.svg
 └── readme.md
 ```
 
 ## Running it locally
-
-No build step required.
 
 ```bash
 git clone https://github.com/sdukesameer/WeatherApi.git
@@ -53,41 +56,25 @@ cd WeatherApi
 python3 -m http.server 8080
 ```
 
-Then visit `http://localhost:8080`.
+Visit `http://localhost:8080`. Serve over `http://` rather than `file://` — service workers and URL parameters need it. To install on a phone, open the deployed GitHub Pages URL (HTTPS) and add it to the home screen.
 
-Serve it over `http://` rather than opening `index.html` from the filesystem — service workers and URL parameters don't work on `file://`.
-
-## API key
-
-`script.js` ships with a demo OpenWeather key so the dashboard works the moment you clone it. **A key committed to a public repo is a public key** — anyone can read it out of the JS bundle or the git history, and burn through its quota. If you fork this, use your own:
-
-```js
-// in the browser console, once — stored in localStorage
-Skyline.setApiKey("your-key-here");
-```
-
-That takes precedence over the bundled key without editing any files. Other helpers: `Skyline.clearApiKey()` and `Skyline.reset()`.
-
-A static site fundamentally cannot keep a key secret — the only real fix is a small backend that holds the key and proxies the requests. That's the honest answer to the question in an interview, and it's why the key here is a throwaway.
+Console helpers: `Skyline.selfTest()` checks the pure helpers (moon phase, date maths, WMO mapping); `Skyline.reset()` clears saved state.
 
 ## How it works (talking points)
 
-- **Autocomplete → coordinates → three parallel requests.** Selecting a city resolves to a lat/lon pair, which is used to call current weather, forecast and air pollution together with `Promise.allSettled` — so a failed air-quality call still leaves you with live conditions, rather than sinking the whole render.
-- **One canonical unit.** Everything is fetched in metric and converted at render time. Switching °C/°F is a pure re-render: no network, no skeleton.
-- **Condition → theme mapping.** Each `weather.main` value (plus the day/night suffix on the icon code) maps to a condition key that tints a time-of-day palette. JS owns the gradient; CSS owns ink and glass.
-- **Contrast is computed, not guessed.** Because the backdrop is live data, it can land anywhere from near-black to near-white. The app measures the WCAG relative luminance of the gradient and flips a `data-surface` attribute at 0.197 — the point where dark and light ink give equal contrast — and the glass panels carry a scrim so text contrast depends on the panel rather than on today's weather.
-- **Timezone handling.** Every city time is derived by shifting the UTC instant by the city's own offset and reading it back with the `getUTC*` family, so the viewer's own timezone never leaks into a city's clock or calendar day.
-- **Sun position math.** The dot's position comes from `(now - sunrise) / (sunset - sunrise)` placed on the SVG path with `getPointAtLength`. Above the Arctic Circle the API can report `sunrise === sunset`, which is special-cased rather than dividing by zero.
-- **Forecast grouping.** The forecast endpoint returns 3-hour steps, so the daily view groups them by local calendar day and picks the slot closest to 1pm as that day's representative reading. Days at either end of the window are partial and marked as such.
-- **Cancellation over racing.** Each new search aborts the previous request instead of letting it land late and overwrite fresher data.
+- **Columns → rows.** Open-Meteo returns parallel arrays per variable; one `rows()` pivot turns them into `{ t, key, temp, wind, … }` records, driven by a short-name → API-variable map. The same map serves the forecast and the archive — the archive simply returns null for what ERA5 doesn't record (UV, visibility, rain chance), and tiles say "Not recorded for this date".
+- **One day context.** Every view renders from `dayCtx(date)`: the daily summary, its 24 hours, air quality if forecast, and live readings if it's today. Switching dates is just rendering a different context.
+- **Cancellation over racing.** New searches and date changes abort the previous request instead of letting it land late.
+- **One canonical unit**, **computed contrast** (WCAG luminance, flipping at 0.197), and **timezone handling** by shifting UTC by the city's offset and reading with `getUTC*` — unchanged from the previous version.
+- **Charts without a library.** One ~70-line SVG function draws lines and bars on independent or shared scales, sized to the sheet's real pixel width, with a pointer-driven readout.
+- **Moon phase** is computed from a reference new moon and the mean synodic month — no API.
 
 ## Known limitations
 
-- The API key is client-side, as described above — fine for a demo, not for production.
-- Free-tier OpenWeather forecasts are 3-hourly, not truly hourly (the "hourly" strip is the raw 3-hour steps).
-- OpenWeather's geocoder matches whole city names, not prefixes — `"new yor"` returns nothing, so the dropdown says so instead of appearing broken.
-- UV index needs the One Call 3.0 subscription, so it isn't shown.
-- Today's high/low can only be built from the readings that remain in the day; late in the evening the app switches to a rolling 24-hour window and labels it.
+- Open-Meteo is free for non-commercial use only.
+- Times use the city's UTC offset at fetch time, so hours after a DST switch inside the 16-day window read an hour off.
+- Air quality has no archive and forecasts 5 days; pollen is Europe-only and not shown.
+- iOS can't be prompted to install — users add it from the share sheet (the app tells them how).
 
 ## Author
 
