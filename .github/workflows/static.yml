@@ -32,7 +32,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Setup Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
       - name: Prepare site
         # Stage only what the app needs — not .git (checkout leaves it in the
         # workspace) and not the readme/talking-points files, which aren't part
